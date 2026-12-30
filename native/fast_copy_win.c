@@ -837,12 +837,8 @@ int bf_open_terminal(const unsigned char *dir_ptr, size_t dir_len) {
     int err = 0;
     wchar_t *wd = utf8_to_wide(dir_ptr, dir_len, &err);
     if (!wd) return -err;
-    size_t dlen = wcslen(wd);
-    wchar_t *args = (wchar_t *)malloc((dlen + 64) * sizeof(wchar_t));
-    if (!args) { free(wd); return -ENOMEM; }
-    swprintf(args, dlen + 64, L"-NoExit -Command \"Set-Location -LiteralPath '%ls'\"", wd);
-    HINSTANCE r = ShellExecuteW(NULL, L"open", L"powershell.exe", args, wd, SW_SHOWNORMAL);
-    free(args);
+    /* Pass working directory via lpDirectory (zero shell string interpolation -> immune to injection). */
+    HINSTANCE r = ShellExecuteW(NULL, L"open", L"powershell.exe", L"-NoExit", wd, SW_SHOWNORMAL);
     free(wd);
     if ((INT_PTR)r <= 32) return -EIO;
     return 0;
