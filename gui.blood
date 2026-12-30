@@ -143,6 +143,8 @@ pub enum GuiMsg {
     OpenContextMenu { pane: PaneId, index: u64 }
     CloseContextMenu
     CopySelectedName
+    ToggleMultiSelect
+    ClearMultiSelect
     QuickLookPrevPage
     QuickLookNextPage
     VideoCmd { cmd: i32 }
@@ -248,6 +250,7 @@ pub struct GuiState {
     pub drives: Vec<DriveEntry> = []
     pub cloud_linux: Vec<PlaceEntry> = []
     pub shelf: Vec<str> = []
+    pub multi_sel: Vec<str> = []
     pub inspector_tab: InspectorTab = .Preview
     pub tool_mode: ToolMode = .None
     pub search_query: str = ""
@@ -2118,6 +2121,27 @@ fn on_gui(mut s: GuiState, move msg: GuiMsg, mut _cmds: ui.Cmds<GuiMsg>) needs {
                 set_status(mut s, "Copied name \"${s.preview_title}\"", false)
             }
         }
+        .ToggleMultiSelect => {
+            if (!s.preview_path.is_empty()) {
+                let found_ix: i64 = -1
+                for i in 0..s.multi_sel.len() {
+                    if (s.multi_sel[i] == s.preview_path) { found_ix = i.to_i64(); break }
+                }
+                if (found_ix >= 0) {
+                    let _ = try { s.multi_sel.remove(found_ix.to_u64())? } catch { std.NotFound { .. } => "" }
+                } else {
+                    s.multi_sel.push(s.preview_path.clone())
+                }
+                set_status(mut s, "Multi-select: ${s.multi_sel.len()} item(s)", false)
+            }
+            s.show_ctxmenu = false
+            s.rev += 1
+        }
+        .ClearMultiSelect => {
+            s.multi_sel.clear()
+            s.show_ctxmenu = false
+            set_status(mut s, "Selection cleared", false)
+        }
         .ToggleQuickLook => {
             if (s.show_quicklook) {
                 s.show_quicklook = false
@@ -3583,6 +3607,10 @@ fn draw_context_menu_overlay(s: GuiState, mut v: ui.View<GuiMsg>) {
             ctx_row(mut v, "cr_cp", .Link, "Copy item path", "Ctrl+Shift+C", .CopySelectedPath)
             ctx_row(mut v, "cr_cn", .Doc, "Copy name", "", .CopySelectedName)
             ctx_row(mut v, "cr_pn", .Bookmark, "Pin folder to sidebar", "", .PinActiveDir)
+            ctx_row(mut v, "cr_ms", .Check, if (s.multi_sel.len() > 0) { "Toggle Select (${s.multi_sel.len()})" } else { "Add to Multi-Select" }, "Ctrl+M", .ToggleMultiSelect)
+            if (s.multi_sel.len() > 0) {
+                ctx_row(mut v, "cr_mc", .Close, "Clear Multi-Select", "", .ClearMultiSelect)
+            }
             hairline_h(mut v, "cx_l3")
             if (s.preview_is_dir) {
                 ctx_row(mut v, "cr_zp", .Archive, "Compress to ZIP", "", .ZipSelected)
@@ -3612,6 +3640,7 @@ fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
         v.key(ui.KeyIn.F { n: 5 }, ui.Mods {}, .RefreshAll)
         v.key(ui.KeyIn.Char { ch: 99u32 }, ui.Mods { ctrl: true }, .CopyFileOs)
         v.key(ui.KeyIn.Char { ch: 118u32 }, ui.Mods { ctrl: true }, .PasteFilesOs)
+        v.key(ui.KeyIn.Char { ch: 109u32 }, ui.Mods { ctrl: true }, .ToggleMultiSelect)
         v.key(ui.KeyIn.Space, ui.Mods {}, .ToggleQuickLook)
         v.key(ui.KeyIn.Escape, ui.Mods {}, .EscapePressed)
         v.key(ui.KeyIn.Up, ui.Mods { opt: true }, .GoUp { pane: s.active_pane })

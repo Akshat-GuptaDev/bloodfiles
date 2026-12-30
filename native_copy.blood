@@ -208,6 +208,12 @@ extern service NativeCopy {
         dst_dir: [u8],
         mut out_count: u32,
     ) -> i32 fails { std.os.Errno } = "bf_clipboard_paste_files"
+
+    fn mft_probe_drive(
+        drive_root: [u8],
+        mut out_records: u64,
+        mut out_supported: i32,
+    ) -> i32 fails { std.os.Errno } = "bf_mft_probe_drive"
 }
 
 pub struct FastSearchResult {
@@ -544,5 +550,13 @@ pub fn clipboard_paste_files_native(dst_dir: str) -> u32 needs { NativeCopy } {
     let cnt: u32 = 0u32
     let _ = try { NativeCopy.clipboard_paste_files(db, mut cnt)? } catch { std.os.Errno { .. } => 0 }
     cnt
+}
+
+pub fn mft_probe_drive_native(drive_root: str) -> (bool, u64) needs { NativeCopy } {
+    let rb: [u8] = drive_root
+    let recs: u64 = 0
+    let sup: i32 = 0
+    let _ = try { NativeCopy.mft_probe_drive(rb, mut recs, mut sup)? } catch { std.os.Errno { .. } => return (false, 0) }
+    (sup != 0, recs)
 }
 

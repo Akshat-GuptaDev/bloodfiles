@@ -1073,4 +1073,7 @@ int bf_ipc_try_forward_or_host(const unsigned char *p, size_t l) { (void)p;(void
 int bf_ipc_poll_open(unsigned char *b, size_t c, unsigned long long *ol) { (void)b;(void)c; if (ol) *ol=0; return 0; }
 int bf_clipboard_copy_file(const unsigned char *p, size_t l) { (void)p;(void)l; return -ENOSYS; }
 int bf_clipboard_paste_files(const unsigned char *d, size_t l, unsigned int *oc) { (void)d;(void)l; if (oc) *oc=0; return -ENOSYS; }
+int bf_mft_probe_drive(const unsigned char *d, size_t l, unsigned long long *or_, int *os) {
+    (void)d;(void)l; if (or_) *or_=0; if (os) *os=0; return -ENOSYS;
+}
 

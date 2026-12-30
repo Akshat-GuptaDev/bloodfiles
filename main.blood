@@ -499,7 +499,7 @@ fn cmd_compare(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.
     std.sys.Stdio.write_out(out.view_of())?
 }
 
-fn cmd_du(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn cmd_du(args: [str]) needs { std.sys.Fs, std.sys.Stdio, NativeCopy } fails { std.sys.IoError } {
     if (args.len() < 2) {
         std.sys.Stdio.eprintln("usage: bloodfiles du <dir> [--top N] [--chart]")
         return
@@ -513,6 +513,25 @@ fn cmd_du(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoErr
         else { i += 1 }
     }
     let t0 = std.perf.now_ns()
+    // Fast native Windows path via du_scan_win.c (FindFirstFileExW + FIND_FIRST_EX_LARGE_FETCH)
+    du_start_slot_native(0, args[1])
+    let r = du_poll_slot_native(0)
+    let waited = 0u64
+    while (r.running && waited < 500000u64) {
+        r = du_poll_slot_native(0)
+        waited += 1
+    }
+    if (!r.running && (r.files > 0 || r.dirs > 0 || r.bytes > 0)) {
+        let t1 = std.perf.now_ns()
+        let out = std.bytes.Bytes.new()
+        out.push_str("${r.files} files, ${r.dirs} dirs, ${format_bytes(r.bytes)} (${r.bytes} B) in ${format_ms(t1 - t0)} [native]\n")
+        if (!r.text.is_empty()) {
+            out.push_str("Largest entries (bytes\tfiles\tis_dir\tname):\n")
+            out.push_str(r.text)
+        }
+        std.sys.Stdio.write_out(out.view_of())?
+        return
+    }
     let stats = disk_usage(args[1], top_n)?
     let t1 = std.perf.now_ns()
     let out = std.bytes.Bytes.new()
@@ -1276,7 +1295,7 @@ pub fn main() -> u8 {
                 else if (cmd == "rename") { cmd_rename(args.view_of(), mut ws)? }
                 else if (cmd == "bulk-rename") { cmd_bulk_rename(args.view_of(), mut ws)? }
                 else if (cmd == "compare") { cmd_compare(args.view_of())? }
-                else if (cmd == "du") { cmd_du(args.view_of())? }
+                else if (cmd == "du") { provide { NativeCopy } { cmd_du(args.view_of())? } }
                 else if (cmd == "dups") { cmd_dups(args.view_of())? }
                 else if (cmd == "organize") { cmd_organize(args.view_of(), mut ws)? }
                 else if (cmd == "zip") { provide { NativeCopy } { cmd_zip(args.view_of())? } }
