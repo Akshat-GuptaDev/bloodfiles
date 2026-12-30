@@ -102,6 +102,8 @@ pub enum GuiMsg {
     // Power actions
     OpenTerminalHere
     CopySelectedPath
+    CopyFileOs
+    PasteFilesOs
     DuplicateSelected
     ZipSelected
     ComputeHash
@@ -1801,6 +1803,24 @@ fn on_gui(mut s: GuiState, move msg: GuiMsg, mut _cmds: ui.Cmds<GuiMsg>) needs {
             try { bloodfiles.copy_text_native(target)? } catch { _ => { ok = false } }
             set_status(mut s, if (ok) { "Copied path to clipboard" } else { "Clipboard busy" }, !ok)
         }
+        .CopyFileOs => {
+            if (selected_row(s, s.active_pane) is .Some(r)) {
+                if (bloodfiles.clipboard_copy_file_native(r.path)) {
+                    set_status(mut s, "Copied \"${r.name}\" to Windows clipboard (Ctrl+V anywhere)", false)
+                } else { set_status(mut s, "Clipboard copy failed", true) }
+            }
+        }
+        .PasteFilesOs => {
+            let dst = active_pane_dir(s)
+            if (!dst.is_empty()) {
+                let cnt = bloodfiles.clipboard_paste_files_native(dst)
+                if (cnt > 0u32) {
+                    if (s.active_pane == .Left) { load_pane_inner(mut s.left, dst.clone()) } else { load_pane_inner(mut s.right, dst.clone()) }
+                    update_preview_for(mut s, s.active_pane)
+                    set_status(mut s, "Pasted ${cnt} item(s) from clipboard", false)
+                } else { set_status(mut s, "No files on clipboard to paste", false) }
+            }
+        }
         .DuplicateSelected => {
             if (selected_row(s, s.active_pane) is .Some(r)) {
                 let ext = bloodfiles.file_ext(r.name)
@@ -3496,6 +3516,8 @@ fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
         v.col("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(c_canvas()), corners: .Sharp }) }) { mut v =>
         v.key(ui.KeyIn.F { n: 1 }, ui.Mods {}, .TogglePalette)
         v.key(ui.KeyIn.F { n: 5 }, ui.Mods {}, .RefreshAll)
+        v.key(ui.KeyIn.Char { ch: 99u32 }, ui.Mods { ctrl: true }, .CopyFileOs)
+        v.key(ui.KeyIn.Char { ch: 118u32 }, ui.Mods { ctrl: true }, .PasteFilesOs)
         v.key(ui.KeyIn.Space, ui.Mods {}, .ToggleQuickLook)
         v.key(ui.KeyIn.Escape, ui.Mods {}, .EscapePressed)
         v.key(ui.KeyIn.Up, ui.Mods { opt: true }, .GoUp { pane: s.active_pane })

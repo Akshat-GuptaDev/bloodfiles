@@ -199,6 +199,15 @@ extern service NativeCopy {
         mut out_buf: [u8],
         mut out_len: u64,
     ) -> i32 fails { std.os.Errno } = "bf_ipc_poll_open"
+
+    fn clipboard_copy_file(
+        path: [u8],
+    ) -> i32 fails { std.os.Errno } = "bf_clipboard_copy_file"
+
+    fn clipboard_paste_files(
+        dst_dir: [u8],
+        mut out_count: u32,
+    ) -> i32 fails { std.os.Errno } = "bf_clipboard_paste_files"
 }
 
 pub struct FastSearchResult {
@@ -522,5 +531,18 @@ pub fn ipc_poll_open_native() -> str needs { NativeCopy } {
     if (n == 0) { return "" }
     let end = if (n < buf.len()) { n } else { buf.len() }
     try { std.text.from_utf8_slice(buf.view_of()[0..end])? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn clipboard_copy_file_native(path: str) -> bool needs { NativeCopy } {
+    let pb: [u8] = path
+    let rc = try { NativeCopy.clipboard_copy_file(pb)? } catch { std.os.Errno { .. } => -1 }
+    rc == 0
+}
+
+pub fn clipboard_paste_files_native(dst_dir: str) -> u32 needs { NativeCopy } {
+    let db: [u8] = dst_dir
+    let cnt: u32 = 0u32
+    let _ = try { NativeCopy.clipboard_paste_files(db, mut cnt)? } catch { std.os.Errno { .. } => 0 }
+    cnt
 }
 
