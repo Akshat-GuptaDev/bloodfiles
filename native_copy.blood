@@ -190,6 +190,15 @@ extern service NativeCopy {
         mut out_buf: [u8],
         mut out_len: u64,
     ) -> i32 fails { std.os.Errno } = "bf_startup_arg"
+
+    fn ipc_try_forward_or_host(
+        path: [u8],
+    ) -> i32 fails { std.os.Errno } = "bf_ipc_try_forward_or_host"
+
+    fn ipc_poll_open(
+        mut out_buf: [u8],
+        mut out_len: u64,
+    ) -> i32 fails { std.os.Errno } = "bf_ipc_poll_open"
 }
 
 pub struct FastSearchResult {
@@ -495,6 +504,21 @@ pub fn startup_arg_native() -> str needs { NativeCopy } {
     let buf: Vec<u8> = Vec.filled(4096, 0u8)
     let n: u64 = 0
     let _ = try { NativeCopy.startup_arg(mut buf, mut n)? } catch { std.os.Errno { .. } => return "" }
+    if (n == 0) { return "" }
+    let end = if (n < buf.len()) { n } else { buf.len() }
+    try { std.text.from_utf8_slice(buf.view_of()[0..end])? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn ipc_try_forward_or_host_native(path: str) -> bool needs { NativeCopy } {
+    let pb: [u8] = path
+    let rc = try { NativeCopy.ipc_try_forward_or_host(pb)? } catch { std.os.Errno { .. } => 0 }
+    rc != 0
+}
+
+pub fn ipc_poll_open_native() -> str needs { NativeCopy } {
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let n: u64 = 0
+    let _ = try { NativeCopy.ipc_poll_open(mut buf, mut n)? } catch { std.os.Errno { .. } => return "" }
     if (n == 0) { return "" }
     let end = if (n < buf.len()) { n } else { buf.len() }
     try { std.text.from_utf8_slice(buf.view_of()[0..end])? } catch { std.Malformed { .. } => "" }

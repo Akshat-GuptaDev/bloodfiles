@@ -220,12 +220,21 @@ static int copy_one_file_w(const wchar_t *src, const wchar_t *dst, unsigned char
         return EISDIR;
     }
 
+    size_t dlen = wcslen(dst);
+    wchar_t *tmp_dst = (wchar_t *)malloc((dlen + 16) * sizeof(wchar_t));
+    if (!tmp_dst) {
+        CloseHandle(in_h);
+        return ENOMEM;
+    }
+    swprintf(tmp_dst, dlen + 16, L"%ls.bf_tmp", dst);
+
     HANDLE out_h = CreateFileW(
-        dst, GENERIC_WRITE, 0,
+        tmp_dst, GENERIC_WRITE, 0,
         NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL
     );
     if (out_h == INVALID_HANDLE_VALUE) {
         int e = winerr_to_errno(GetLastError());
+        free(tmp_dst);
         CloseHandle(in_h);
         return e;
     }
@@ -257,6 +266,15 @@ static int copy_one_file_w(const wchar_t *src, const wchar_t *dst, unsigned char
     }
     CloseHandle(in_h);
     CloseHandle(out_h);
+    if (rc == 0) {
+        if (!MoveFileExW(tmp_dst, dst, MOVEFILE_REPLACE_EXISTING)) {
+            rc = winerr_to_errno(GetLastError());
+            DeleteFileW(tmp_dst);
+        }
+    } else {
+        DeleteFileW(tmp_dst);
+    }
+    free(tmp_dst);
     if (rc == 0 && copied) {
         *copied = total;
     }

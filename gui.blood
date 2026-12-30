@@ -3695,15 +3695,72 @@ fn sync_disk_usage_poll(mut r: ui.app.Runner<u8, GuiMsg>, mut s: GuiState) needs
     if (any_running) { r.invalidate(0u8) }
 }
 
+fn prefs_path() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("APPDATA").unwrap_or(std.sys.Env.var("HOME").unwrap_or(""))
+    if (base.is_empty()) { return "" }
+    join_path(clean_dir_path(base), "bloodfiles_gui_prefs.tsv")
+}
+
+fn save_gui_prefs(s: GuiState) needs { std.sys.Env, bloodfiles.NativeCopy } {
+    let p = prefs_path()
+    if (p.is_empty()) { return }
+    let g = if (s.view_mode == .Grid) { "1" } else { "0" }
+    let txt = "decimal=${if (s.decimal_sizes) { "1" } else { "0" }}\nauto_video=${if (s.auto_open_video) { "1" } else { "0" }}\nhidden=${if (s.show_hidden) { "1" } else { "0" }}\noffice_host=${if (s.office_host_enabled) { "1" } else { "0" }}\ndual=${if (s.dual_pane) { "1" } else { "0" }}\ninsp=${if (s.show_inspector) { "1" } else { "0" }}\ngrid=${g}\n"
+    let b: [u8] = txt
+    let _ = try { bloodfiles.atomic_write_safe(p, b)? } catch { std.os.Errno { .. } => () }
+}
+
+fn load_gui_prefs(mut s: GuiState) needs { std.sys.Env, std.sys.Fs } {
+    let p = prefs_path()
+    if (p.is_empty()) { return }
+    let data = try { std.sys.Fs.read_regular_bounded_nofollow(p, 8192)? } catch { _ => return }
+    let txt = try { std.text.from_utf8_slice(data.view_of())? } catch { std.Malformed { .. } => return }
+    let start: u64 = 0
+    for i in 0..txt.len() {
+        if (txt.byte(i) == '\n') {
+            let line = txt[start..i].clone()
+            if (line == "decimal=1") { s.decimal_sizes = true }
+            else if (line == "auto_video=1") { s.auto_open_video = true }
+            else if (line == "hidden=1") { s.show_hidden = true }
+            else if (line == "office_host=0") { s.office_host_enabled = false }
+            else if (line == "dual=1") { s.dual_pane = true }
+            else if (line == "insp=0") { s.show_inspector = false }
+            else if (line == "grid=1") { s.view_mode = .Grid }
+            start = i + 1
+        }
+    }
+}
+
+fn sync_ipc_open(mut r: ui.app.Runner<u8, GuiMsg>, mut s: GuiState) needs { std.sys.Fs, bloodfiles.NativeCopy } {
+    let req = bloodfiles.ipc_poll_open_native()
+    if (req.is_empty()) { return }
+    if (req.len() == 1 && req.byte(0) == 1) { return }
+    let clean_p = clean_dir_path(req)
+    let ok = try { std.sys.Fs.exists(clean_p)? } catch { std.sys.IoError { .. } => false }
+    if (ok) {
+        s.tabs.push(TabEntry { page: .Folder, dir: clean_p.clone(), title: bloodfiles.basename(clean_p) })
+        s.active_tab = s.tabs.len() - 1
+        s.active_pane = .Left
+        load_pane_inner(mut s.left, clean_p.clone())
+        update_preview_for(mut s, .Left)
+        set_status(mut s, "Opened ${clean_p}", false)
+        r.invalidate(0u8)
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         provide { bloodfiles.NativeCopy } {
             provide { ui.WindowHost } {
+                let arg_dir = bloodfiles.startup_arg_native()
+                if (bloodfiles.ipc_try_forward_or_host_native(arg_dir)) {
+                    return 0u8
+                }
                 let state = create_initial_state()
+                load_gui_prefs(mut state)
                 let (st_flag, cm_flag) = bloodfiles.win_reg_flags_native()
                 state.win_startup_on = st_flag
                 state.win_ctxmenu_on = cm_flag
-                let arg_dir = bloodfiles.startup_arg_native()
                 if (!arg_dir.is_empty()) {
                     let clean_arg = clean_dir_path(arg_dir)
                     let is_ok = try { std.sys.Fs.exists(clean_arg)? } catch { std.sys.IoError { .. } => false }
@@ -3727,7 +3784,9 @@ pub fn main() -> u8 {
                 )) {
                     sync_preview_thumbnail(mut r, mut state)
                     sync_disk_usage_poll(mut r, mut state)
+                    sync_ipc_open(mut r, mut state)
                 }
+                save_gui_prefs(state)
                 0u8
             }
         }

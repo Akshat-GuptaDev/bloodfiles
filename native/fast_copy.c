@@ -1069,4 +1069,6 @@ int bf_media_metadata(const unsigned char *p, size_t l, unsigned char *b, size_t
 }
 int bf_trash_to_recycle_bin(const unsigned char *p, size_t l) { (void)p;(void)l; return -ENOSYS; }
 int bf_startup_arg(unsigned char *b, size_t c, unsigned long long *ol) { (void)b;(void)c; if (ol) *ol=0; return -ENOSYS; }
+int bf_ipc_try_forward_or_host(const unsigned char *p, size_t l) { (void)p;(void)l; return 0; }
+int bf_ipc_poll_open(unsigned char *b, size_t c, unsigned long long *ol) { (void)b;(void)c; if (ol) *ol=0; return 0; }
 
