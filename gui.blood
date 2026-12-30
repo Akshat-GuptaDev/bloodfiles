@@ -3703,6 +3703,17 @@ pub fn main() -> u8 {
                 let (st_flag, cm_flag) = bloodfiles.win_reg_flags_native()
                 state.win_startup_on = st_flag
                 state.win_ctxmenu_on = cm_flag
+                let arg_dir = bloodfiles.startup_arg_native()
+                if (!arg_dir.is_empty()) {
+                    let clean_arg = clean_dir_path(arg_dir)
+                    let is_ok = try { std.sys.Fs.exists(clean_arg)? } catch { std.sys.IoError { .. } => false }
+                    if (is_ok) {
+                        load_pane_inner(mut state.left, clean_arg.clone())
+                        sync_active_tab(mut state)
+                        update_preview_for(mut state, .Left)
+                        set_status(mut state, "Opened ${clean_arg}", false)
+                    }
+                }
                 let r = ui.app.Runner.open<u8, GuiMsg>()
                 r.set_idle_wait_ms(120u64)
                 defer r.close()

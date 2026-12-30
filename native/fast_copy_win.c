@@ -1543,34 +1543,74 @@ int bf_win_reg_flags(int *out_startup, int *out_ctxmenu) {
 }
 
 int bf_win_set_default_fm(int enable) {
+    const wchar_t *keys[2] = {
+        L"Software\\Classes\\Directory\\shell",
+        L"Software\\Classes\\Folder\\shell"
+    };
+    const wchar_t *subkeys[2] = {
+        L"Software\\Classes\\Directory\\shell\\bloodfiles",
+        L"Software\\Classes\\Folder\\shell\\bloodfiles"
+    };
+    const wchar_t *cmdkeys[2] = {
+        L"Software\\Classes\\Directory\\shell\\bloodfiles\\command",
+        L"Software\\Classes\\Folder\\shell\\bloodfiles\\command"
+    };
     if (enable) {
         wchar_t exe[MAX_PATH];
         if (GetModuleFileNameW(NULL, exe, MAX_PATH) == 0) return -EINVAL;
-        HKEY hk = NULL, cmd = NULL;
-        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell\\bloodfiles", 0, NULL, 0, KEY_SET_VALUE, NULL, &hk, NULL) != ERROR_SUCCESS) return -EACCES;
         const wchar_t *label = L"Open in bloodfiles";
-        RegSetValueExW(hk, NULL, 0, REG_SZ, (const BYTE *)label, (DWORD)((wcslen(label) + 1) * sizeof(wchar_t)));
-        RegSetValueExW(hk, L"Icon", 0, REG_SZ, (const BYTE *)exe, (DWORD)((wcslen(exe) + 1) * sizeof(wchar_t)));
-        if (RegCreateKeyExW(hk, L"command", 0, NULL, 0, KEY_SET_VALUE, NULL, &cmd, NULL) == ERROR_SUCCESS) {
-            wchar_t val[MAX_PATH + 16];
-            swprintf(val, MAX_PATH + 16, L"\"%s\" \"%%1\"", exe);
-            RegSetValueExW(cmd, NULL, 0, REG_SZ, (const BYTE *)val, (DWORD)((wcslen(val) + 1) * sizeof(wchar_t)));
-            RegCloseKey(cmd);
-        }
-        RegCloseKey(hk);
-        /* Set as default folder verb under HKCU only (reversible, Explorer stays intact) */
-        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell", 0, NULL, 0, KEY_SET_VALUE, NULL, &hk, NULL) == ERROR_SUCCESS) {
-            const wchar_t *def = L"bloodfiles";
-            RegSetValueExW(hk, NULL, 0, REG_SZ, (const BYTE *)def, (DWORD)((wcslen(def) + 1) * sizeof(wchar_t)));
-            RegCloseKey(hk);
+        const wchar_t *def = L"bloodfiles";
+        wchar_t val[MAX_PATH + 16];
+        swprintf(val, MAX_PATH + 16, L"\"%s\" \"%%1\"", exe);
+        for (int i = 0; i < 2; i++) {
+            HKEY hk = NULL, cmd = NULL;
+            if (RegCreateKeyExW(HKEY_CURRENT_USER, subkeys[i], 0, NULL, 0, KEY_SET_VALUE, NULL, &hk, NULL) == ERROR_SUCCESS) {
+                RegSetValueExW(hk, NULL, 0, REG_SZ, (const BYTE *)label, (DWORD)((wcslen(label) + 1) * sizeof(wchar_t)));
+                RegSetValueExW(hk, L"Icon", 0, REG_SZ, (const BYTE *)exe, (DWORD)((wcslen(exe) + 1) * sizeof(wchar_t)));
+                if (RegCreateKeyExW(hk, L"command", 0, NULL, 0, KEY_SET_VALUE, NULL, &cmd, NULL) == ERROR_SUCCESS) {
+                    RegSetValueExW(cmd, NULL, 0, REG_SZ, (const BYTE *)val, (DWORD)((wcslen(val) + 1) * sizeof(wchar_t)));
+                    RegCloseKey(cmd);
+                }
+                RegCloseKey(hk);
+            }
+            if (RegCreateKeyExW(HKEY_CURRENT_USER, keys[i], 0, NULL, 0, KEY_SET_VALUE, NULL, &hk, NULL) == ERROR_SUCCESS) {
+                RegSetValueExW(hk, NULL, 0, REG_SZ, (const BYTE *)def, (DWORD)((wcslen(def) + 1) * sizeof(wchar_t)));
+                RegCloseKey(hk);
+            }
         }
     } else {
-        HKEY hk = NULL;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell", 0, KEY_SET_VALUE, &hk) == ERROR_SUCCESS) {
-            RegDeleteValueW(hk, NULL);
-            RegCloseKey(hk);
+        for (int i = 0; i < 2; i++) {
+            HKEY hk = NULL;
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, keys[i], 0, KEY_SET_VALUE, &hk) == ERROR_SUCCESS) {
+                RegDeleteValueW(hk, NULL);
+                RegCloseKey(hk);
+            }
+            RegDeleteKeyW(HKEY_CURRENT_USER, cmdkeys[i]);
+            RegDeleteKeyW(HKEY_CURRENT_USER, subkeys[i]);
         }
     }
+    return 0;
+}
+
+/* Return argv[1] as UTF-8 so launching `bloodfiles.exe "C:\Some Folder"` opens that folder directly. */
+int bf_startup_arg(unsigned char *out_buf, size_t out_cap, unsigned long long *out_len) {
+    if (out_len) *out_len = 0;
+    if (!out_buf || out_cap == 0) return -EINVAL;
+    int argc = 0;
+    wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv || argc < 2 || !argv[1] || argv[1][0] == L'\0') {
+        if (argv) LocalFree(argv);
+        return 0;
+    }
+    size_t ulen = 0;
+    char *u = wide_to_utf8(argv[1], &ulen);
+    LocalFree(argv);
+    if (!u || ulen == 0) { if (u) free(u); return 0; }
+    for (size_t i = 0; i < ulen; i++) if (u[i] == '\\') u[i] = '/';
+    size_t n = ulen < out_cap ? ulen : out_cap;
+    memcpy(out_buf, u, n);
+    free(u);
+    if (out_len) *out_len = (unsigned long long)n;
     return 0;
 }
 
