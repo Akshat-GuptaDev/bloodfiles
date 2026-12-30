@@ -1,0 +1,1436 @@
+namespace bloodfiles
+
+// Core file manager operations v0.3:
+// - Fast buffered copy engine with conflict policies & optional byte verification
+// - Smart sort_rows (skips re-sort when already sorted by name; reverses in-place)
+// - Substring & ranked fuzzy search + persistent name index
+// - Disk usage + top-N largest files
+// - Duplicate finder with 4 KiB partial-file pre-hashing
+// - Dual-pane folder compare with optional byte-level content check
+// - Bulk rename with regex & sequential numbering ({n} / {001})
+// - Organizing rules with extension, name substring, and min-size filters
+// - Preview + pure-Blood ZIP & TAR archive browsing/creation/extraction
+
+@derive(std.Eq, std.Show)
+pub struct FileRow {
+    pub name: str,
+    pub path: str,
+    pub kind: std.sys.FileKind,
+    pub size: u64,
+    pub mtime_ns: i64,
+}
+
+@derive(std.Eq, Copy)
+pub enum SortBy {
+    Name,
+    Size,
+    Kind,
+    Mtime,
+}
+
+@derive(std.Eq, Copy)
+pub enum ConflictPolicy {
+    Replace,
+    Skip,
+    KeepBoth,
+}
+
+@derive(Copy)
+pub struct CopyStats {
+    pub files: u64,
+    pub dirs: u64,
+    pub skipped: u64,
+    pub bytes: u64,
+    pub verified: u64,
+}
+
+pub struct DuEntry {
+    pub path: str,
+    pub size: u64,
+}
+
+pub struct DuStats {
+    pub files: u64,
+    pub dirs: u64,
+    pub symlinks: u64,
+    pub other: u64,
+    pub bytes: u64,
+    pub top: Vec<DuEntry>,
+}
+
+pub struct DupGroup {
+    pub size: u64,
+    pub hash: u64,
+    pub paths: Vec<str>,
+}
+
+@derive(std.Eq, Copy)
+pub enum CompareStatus {
+    OnlyLeft,
+    OnlyRight,
+    NewerLeft,
+    NewerRight,
+    DiffSize,
+    DiffContent,
+    Same,
+}
+
+pub struct CompareEntry {
+    pub name: str,
+    pub status: CompareStatus,
+    pub left_size: u64,
+    pub right_size: u64,
+}
+
+pub struct RenameOp {
+    pub dir: str,
+    pub from_name: str,
+    pub to_name: str,
+}
+
+pub struct OrganizeOp {
+    pub from_path: str,
+    pub to_path: str,
+}
+
+pub struct ArchiveEntryRow {
+    pub path: str,
+    pub size: u64,
+    pub is_dir: bool,
+}
+
+pub fn kind_rank(k: std.sys.FileKind) -> u8 {
+    match k {
+        .Dir => 0,
+        .File => 1,
+        .Symlink => 2,
+        .Other => 3,
+    }
+}
+
+pub fn kind_label(k: std.sys.FileKind) -> str {
+    match k {
+        .Dir => "DIR ",
+        .File => "FILE",
+        .Symlink => "LINK",
+        .Other => "OTHR",
+    }
+}
+
+pub fn compare_label(s: CompareStatus) -> str {
+    match s {
+        .OnlyLeft => "ONLY_L ",
+        .OnlyRight => "ONLY_R ",
+        .NewerLeft => "NEW_L  ",
+        .NewerRight => "NEW_R  ",
+        .DiffSize => "DIFF_SZ",
+        .DiffContent => "DIFF_CT",
+        .Same => "SAME   ",
+    }
+}
+
+pub fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if (a < b) { .Less } else if (a > b) { .Greater } else { .Equal }
+}
+
+pub fn cmp_i64(a: i64, b: i64) -> Ordering {
+    if (a < b) { .Less } else if (a > b) { .Greater } else { .Equal }
+}
+
+pub fn cmp_str(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let al = ab.len()
+    let bl = bb.len()
+    let n = if (al < bl) { al } else { bl }
+    let i: u64 = 0
+    while (i < n) {
+        let ac = ab[i]
+        let bc = bb[i]
+        if (ac < bc) { return .Less }
+        if (ac > bc) { return .Greater }
+        i += 1
+    }
+    cmp_u64(al, bl)
+}
+
+pub fn flip_ordering(o: Ordering) -> Ordering {
+    match o {
+        .Less => .Greater,
+        .Equal => .Equal,
+        .Greater => .Less,
+    }
+}
+
+pub fn compare_rows(a: FileRow, b: FileRow, by: SortBy, reverse: bool) -> Ordering {
+    let ord: Ordering = match by {
+        .Name => cmp_str(a.name, b.name),
+        .Size => {
+            let s = cmp_u64(a.size, b.size)
+            if (s == .Equal) { cmp_str(a.name, b.name) } else { s }
+        },
+        .Kind => {
+            let k = cmp_u64(kind_rank(a.kind).to_u64(), kind_rank(b.kind).to_u64())
+            if (k == .Equal) { cmp_str(a.name, b.name) } else { k }
+        },
+        .Mtime => {
+            let m = cmp_i64(a.mtime_ns, b.mtime_ns)
+            if (m == .Equal) { cmp_str(a.name, b.name) } else { m }
+        },
+    }
+    if (reverse) { flip_ordering(ord) } else { ord }
+}
+
+pub fn parse_sort(s: str) -> SortBy {
+    if (s == "size") { .Size }
+    else if (s == "kind") { .Kind }
+    else if (s == "mtime") { .Mtime }
+    else { .Name }
+}
+
+pub fn parse_conflict(s: str) -> ConflictPolicy {
+    if (s == "skip") { .Skip }
+    else if (s == "keep-both") { .KeepBoth }
+    else { .Replace }
+}
+
+pub fn format_bytes(n: u64) -> str {
+    if (n < 1024) {
+        "${n} B"
+    } else if (n < 1048576) {
+        let kib = n / 1024
+        "${kib} KiB"
+    } else if (n < 1073741824) {
+        let mib = n / 1048576
+        "${mib} MiB"
+    } else {
+        let gib = n / 1073741824
+        "${gib} GiB"
+    }
+}
+
+pub fn format_ms(elapsed_ns: u64) -> str {
+    let ms = elapsed_ns / 1000000
+    let rem = (elapsed_ns % 1000000) / 1000
+    let frac = if (rem < 10) { "00${rem}" } else if (rem < 100) { "0${rem}" } else { "${rem}" }
+    "${ms}.${frac} ms"
+}
+
+pub fn format_seq(n: u64, width: u64) -> str {
+    let s = "${n}"
+    if (s.len() >= width) { return s }
+    let pad = width - s.len()
+    let out = std.bytes.Bytes.new()
+    for _ in 0..pad {
+        out.push_byte('0')
+    }
+    out.push_str(s)
+    try { out.to_str()? } catch { std.Malformed { .. } => s }
+}
+
+pub fn file_ext(name: str) -> str {
+    let n = name.len()
+    let i = n
+    while (i > 0) {
+        i -= 1
+        let b = name.byte(i)
+        if (b == 46) {
+            if (i == 0 || i + 1 >= n) { return "" }
+            return name[i + 1..n].clone()
+        }
+        if (b == 47) {
+            return ""
+        }
+    }
+    ""
+}
+
+pub fn file_stem(name: str) -> str {
+    let ext = file_ext(name)
+    if (ext.is_empty()) { return name.clone() }
+    let cut = name.len() - ext.len() - 1
+    name[0..cut].clone()
+}
+
+pub fn basename(path: str) -> str {
+    let n = path.len()
+    let i = n
+    while (i > 0) {
+        i -= 1
+        if (path.byte(i) == 47) {
+            return path[i + 1..n].clone()
+        }
+    }
+    path.clone()
+}
+
+pub fn is_archive_path(path: str) -> bool {
+    let e = file_ext(path)
+    e == "zip" || e == "tar"
+}
+
+pub fn list_dir(dir: str, with_stat: bool) -> Vec<FileRow> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let rows: Vec<FileRow> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        let e = entries.get_view(i)
+        if (e is .Some(ev)) {
+            let name = ev.name.clone()
+            let full = std.path.join(dir, name)
+            let size: u64 = 0
+            let mtime_ns: i64 = 0
+            let kind = ev.kind
+            if (with_stat) {
+                let st_res = try { std.sys.Fs.lstat(full)? } catch { std.sys.IoError { .. } => {
+                    rows.push(FileRow { name, path: full, kind, size: 0, mtime_ns: 0 })
+                    continue
+                }}
+                size = st_res.len
+                mtime_ns = st_res.modified.ns
+                kind = st_res.kind
+            }
+            rows.push(FileRow { name, path: full, kind, size, mtime_ns })
+        }
+    }
+    rows
+}
+
+fn is_sorted_by_name_asc(rows: [FileRow]) -> bool {
+    if (rows.len() <= 1) { return true }
+    for i in 1..rows.len() {
+        if (cmp_str(rows[i - 1].name, rows[i].name) == .Greater) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn sort_rows(mut rows: Vec<FileRow>, by: SortBy, reverse: bool) {
+    // Fast path: std.sys.SystemFs.list already returns entries sorted ascending by name.
+    if (by == .Name && !reverse && is_sorted_by_name_asc(rows.view_of())) {
+        return
+    }
+    rows.sort_by { a, b => compare_rows(a, b, by, reverse) }
+}
+
+pub fn collect_tree_paths(root: str, max_items: u64) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths: Vec<str> = []
+    let stack: Vec<str> = [root.clone()]
+    while (!stack.is_empty()) {
+        if (max_items > 0 && paths.len() >= max_items) {
+            break
+        }
+        let dir = stack.pop() catch { NotFound { .. } => break }
+        let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => continue }
+        for i in 0..entries.len() {
+            if (entries.get_view(i) is .Some(ev)) {
+                let name = ev.name.clone()
+                if (name == ".git" || name == "node_modules") {
+                    continue
+                }
+                let full = std.path.join(dir, name)
+                paths.push(full.clone())
+                if (max_items > 0 && paths.len() >= max_items) {
+                    break
+                }
+                if (ev.kind == .Dir) {
+                    stack.push(full)
+                }
+            }
+        }
+    }
+    paths
+}
+
+pub fn search_tree(root: str, query: str, limit: u64) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let matches: Vec<str> = []
+    let stack: Vec<str> = [root.clone()]
+    while (!stack.is_empty()) {
+        if (limit > 0 && matches.len() >= limit) {
+            break
+        }
+        let dir = stack.pop() catch { NotFound { .. } => break }
+        let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => continue }
+        for i in 0..entries.len() {
+            if (entries.get_view(i) is .Some(ev)) {
+                let is_dir = ev.kind == .Dir
+                let is_match = ev.name.contains(query)
+                if (!is_dir && !is_match) {
+                    continue
+                }
+                let full = std.path.join(dir, ev.name)
+                if (is_match) {
+                    matches.push(full.clone())
+                    if (limit > 0 && matches.len() >= limit) {
+                        break
+                    }
+                }
+                if (is_dir) {
+                    stack.push(full)
+                }
+            }
+        }
+    }
+    matches
+}
+
+struct DirDepth {
+    dir: str,
+    depth: u64,
+}
+
+pub fn search_tree_depth(root: str, query: str, limit: u64, max_depth: u64) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let matches: Vec<str> = []
+    let stack: Vec<DirDepth> = [DirDepth { dir: root.clone(), depth: 0 }]
+    while (!stack.is_empty()) {
+        if (limit > 0 && matches.len() >= limit) {
+            break
+        }
+        let item = stack.pop() catch { NotFound { .. } => break }
+        let entries = try { std.sys.Fs.list(item.dir)? } catch { std.sys.IoError { .. } => continue }
+        for i in 0..entries.len() {
+            if (entries.get_view(i) is .Some(ev)) {
+                let is_dir = ev.kind == .Dir
+                let is_match = ev.name.contains(query)
+                if (!is_dir && !is_match) {
+                    continue
+                }
+                let full = std.path.join(item.dir, ev.name)
+                if (is_match) {
+                    matches.push(full.clone())
+                    if (limit > 0 && matches.len() >= limit) {
+                        break
+                    }
+                }
+                if (is_dir && (max_depth == 0 || item.depth + 1 < max_depth)) {
+                    stack.push(DirDepth { dir: full, depth: item.depth + 1 })
+                }
+            }
+        }
+    }
+    matches
+}
+
+pub fn fuzzy_search(root: str, query: str, limit: u64) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = collect_tree_paths(root, 100000)?
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let lim = if (limit == 0) { 50 } else { limit }
+    let ranked = matcher.rank_lines(query, all.view_of(), lim, .Fuzzy)
+    let out: Vec<str> = Vec.with_capacity(ranked.len())
+    for i in 0..ranked.len() {
+        if (ranked.get_view(i) is .Some(rk)) {
+            if (rk.index < all.len()) {
+                out.push(all[rk.index].clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn build_name_index(root: str, index_path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(index_path) catch { NotFound { .. } => "" }
+    if (!parent.is_empty()) {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let all = collect_tree_paths(root, 500000)?
+    let out = std.bytes.Bytes.new()
+    for i in 0..all.len() {
+        out.push_str(all[i])
+        out.push_byte('\n')
+    }
+    std.sys.Fs.write_atomic(index_path, out.view_of())?
+    all.len()
+}
+
+fn bytes_contains(hay: [u8], needle: [u8]) -> bool {
+    let hl = hay.len()
+    let nl = needle.len()
+    if (nl == 0) { return true }
+    if (nl > hl) { return false }
+    let first = needle[0]
+    let last_start = hl - nl
+    let i: u64 = 0
+    while (i <= last_start) {
+        if (hay[i] == first) {
+            let matched = true
+            for j in 1..nl {
+                if (hay[i + j] != needle[j]) {
+                    matched = false
+                    break
+                }
+            }
+            if (matched) { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn search_name_index(index_path: str, query: str, limit: u64, use_fuzzy: bool) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (use_fuzzy) {
+        let text = try { std.sys.Fs.read_text(index_path)? } catch {
+            std.Malformed { .. } => return [],
+            _ => ?,
+        }
+        let lines = text.lines()
+        let matcher = fuzzy.Matcher.new(.Smart)
+        let lim = if (limit == 0) { 50 } else { limit }
+        let ranked = matcher.rank_lines(query, lines.view_of(), lim, .Fuzzy)
+        let out: Vec<str> = Vec.with_capacity(ranked.len())
+        for i in 0..ranked.len() {
+            if (ranked.get_view(i) is .Some(rk)) {
+                if (rk.index < lines.len()) {
+                    out.push(lines[rk.index].clone())
+                }
+            }
+        }
+        return out
+    }
+    // Zero-alloc line scan over raw index bytes; only allocate matching lines.
+    let raw = std.sys.Fs.read(index_path)?
+    let hay = raw.view_of()
+    let needle: [u8] = query
+    let out: Vec<str> = []
+    let n = hay.len()
+    let start: u64 = 0
+    while (start < n) {
+        let end = start
+        while (end < n && hay[end] != 10) {
+            end += 1
+        }
+        let line_end = if (end > start && hay[end - 1] == 13) { end - 1 } else { end }
+        if (line_end > start && bytes_contains(hay[start..line_end], needle)) {
+            let s = try { std.text.from_utf8_slice(hay[start..line_end])? } catch { std.Malformed { .. } => "" }
+            if (!s.is_empty()) {
+                out.push(s)
+                if (limit > 0 && out.len() >= limit) {
+                    break
+                }
+            }
+        }
+        start = end + 1
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn fnv1a_64(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    let prime: u64 = 1099511628211
+    for i in 0..bytes.len() {
+        h = h ^ bytes[i].to_u64()
+        h = h * prime
+    }
+    h
+}
+
+pub fn hash_file_full(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    fnv1a_64(data.view_of())
+}
+
+pub fn hash_file_prefix(path: str, max_bytes: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+    fnv1a_64(data.view_of())
+}
+
+fn keep_both_path(dst: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (!std.sys.Fs.exists(dst)?) { return dst.clone() }
+    let parent = std.path.parent(dst) catch { NotFound { .. } => "." }
+    let name = basename(dst)
+    let stem = file_stem(name)
+    let ext = file_ext(name)
+    let n: u64 = 1
+    while (n < 10000) {
+        let candidate_name = if (ext.is_empty()) { "${stem} (${n})" } else { "${stem} (${n}).${ext}" }
+        let candidate = std.path.join(parent, candidate_name)
+        if (!std.sys.Fs.exists(candidate)?) {
+            return candidate
+        }
+        n += 1
+    }
+    dst.clone()
+}
+
+// Fast direct open/read_some/write_all copy reusing a single scratch Bytes buffer
+// (avoids per-file temporary file + atomic rename overhead in std.sys.Fs.copy_file).
+pub fn copy_file_fast(src: str, dst: str, mut buf: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let in_fd = std.sys.Fs.open(src, .Read)?
+    let out_fd = try { std.sys.Fs.open(dst, .ReadWriteCreateTrunc)? } catch { e => {
+        std.sys.Fs.close_quiet(move in_fd)
+        fail e
+    }}
+    let total: u64 = 0
+    while (true) {
+        buf.clear()
+        let n = try { std.sys.Fs.read_some(in_fd, mut buf)? } catch { e => {
+            std.sys.Fs.close_quiet(move in_fd)
+            std.sys.Fs.close_quiet(move out_fd)
+            fail e
+        }}
+        if (n == 0) { break }
+        try { std.sys.Fs.write_all(out_fd, buf.view_of())? } catch { e => {
+            std.sys.Fs.close_quiet(move in_fd)
+            std.sys.Fs.close_quiet(move out_fd)
+            fail e
+        }}
+        total += n
+    }
+    std.sys.Fs.close_quiet(move in_fd)
+    std.sys.Fs.close_quiet(move out_fd)
+    total
+}
+
+pub fn copy_tree_ex(src: str, dst: str, policy: ConflictPolicy, verify: bool) -> CopyStats needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (is_subpath(dst, src)) {
+        fail std.sys.IoError { kind: .Invalid, path: dst.clone() }
+    }
+    let stats = CopyStats { files: 0, dirs: 0, skipped: 0, bytes: 0, verified: 0 }
+    let buf = std.bytes.Bytes.with_capacity(262144)
+    let st = std.sys.Fs.lstat(src)?
+    if (st.kind != .Dir) {
+        let target = if (policy == .Skip && std.sys.Fs.exists(dst)?) {
+            stats.skipped += 1
+            return stats
+        } else if (policy == .KeepBoth) {
+            keep_both_path(dst)?
+        } else {
+            dst.clone()
+        }
+        let copied = copy_file_fast(src, target, mut buf)?
+        stats.files = 1
+        stats.bytes = copied
+        if (verify && hash_file_full(src)? == hash_file_full(target)?) {
+            stats.verified = 1
+        }
+        return stats
+    }
+    std.sys.Fs.make_dir_all(dst)?
+    stats.dirs += 1
+    let stack_src: Vec<str> = [src.clone()]
+    let stack_dst: Vec<str> = [dst.clone()]
+    while (!stack_src.is_empty()) {
+        let cur_src = stack_src.pop() catch { NotFound { .. } => break }
+        let cur_dst = stack_dst.pop() catch { NotFound { .. } => break }
+        let entries = std.sys.Fs.list(cur_src)?
+        for i in 0..entries.len() {
+            if (entries.get_view(i) is .Some(ev)) {
+                let s_path = std.path.join(cur_src, ev.name)
+                let d_path = std.path.join(cur_dst, ev.name)
+                if (ev.kind == .Dir) {
+                    std.sys.Fs.make_dir_all(d_path)?
+                    stats.dirs += 1
+                    stack_src.push(s_path)
+                    stack_dst.push(d_path)
+                } else if (ev.kind == .File) {
+                    let target = if (policy == .Skip && std.sys.Fs.exists(d_path)?) {
+                        stats.skipped += 1
+                        continue
+                    } else if (policy == .KeepBoth) {
+                        keep_both_path(d_path)?
+                    } else {
+                        d_path
+                    }
+                    let copied = copy_file_fast(s_path, target, mut buf)?
+                    stats.files += 1
+                    stats.bytes += copied
+                    if (verify && hash_file_full(s_path)? == hash_file_full(target)?) {
+                        stats.verified += 1
+                    }
+                }
+            }
+        }
+    }
+    stats
+}
+
+pub fn copy_tree(src: str, dst: str) -> CopyStats needs { std.sys.Fs } fails { std.sys.IoError } {
+    copy_tree_ex(src, dst, .Replace, false)?
+}
+
+pub fn disk_usage(root: str, top_n: u64) -> DuStats needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stats = DuStats { files: 0, dirs: 0, symlinks: 0, other: 0, bytes: 0, top: [] }
+    let all_files: Vec<DuEntry> = []
+    let stack: Vec<str> = [root.clone()]
+    while (!stack.is_empty()) {
+        let dir = stack.pop() catch { NotFound { .. } => break }
+        stats.dirs += 1
+        let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => continue }
+        for i in 0..entries.len() {
+            if (entries.get_view(i) is .Some(ev)) {
+                let full = std.path.join(dir, ev.name)
+                match ev.kind {
+                    .Dir => {
+                        stack.push(full)
+                    },
+                    .File => {
+                        stats.files += 1
+                        let st_res = try { std.sys.Fs.lstat(full)? } catch { std.sys.IoError { .. } => continue }
+                        stats.bytes += st_res.len
+                        if (top_n > 0) {
+                            all_files.push(DuEntry { path: full, size: st_res.len })
+                        }
+                    },
+                    .Symlink => {
+                        stats.symlinks += 1
+                    },
+                    .Other => {
+                        stats.other += 1
+                    },
+                }
+            }
+        }
+    }
+    if (top_n > 0 && !all_files.is_empty()) {
+        all_files.sort_by { a, b => cmp_u64(b.size, a.size) }
+        let take = if (top_n < all_files.len()) { top_n } else { all_files.len() }
+        for i in 0..take {
+            if (all_files.get_view(i) is .Some(e)) {
+                stats.top.push(DuEntry { path: e.path.clone(), size: e.size })
+            }
+        }
+    }
+    stats
+}
+
+struct KeyPath {
+    key: u64,
+    path: str,
+}
+
+pub fn find_duplicates(root: str) -> Vec<DupGroup> needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Stage 1: collect (size, path) flatly and sort/group once (O(N log N), zero O(N^2) Map cloning).
+    let by_size: Vec<KeyPath> = []
+    let stack: Vec<str> = [root.clone()]
+    while (!stack.is_empty()) {
+        let dir = stack.pop() catch { NotFound { .. } => break }
+        let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => continue }
+        for i in 0..entries.len() {
+            if (entries.get_view(i) is .Some(ev)) {
+                let full = std.path.join(dir, ev.name)
+                if (ev.kind == .Dir) {
+                    stack.push(full)
+                } else if (ev.kind == .File) {
+                    let st_res = try { std.sys.Fs.lstat(full)? } catch { std.sys.IoError { .. } => continue }
+                    if (st_res.len == 0) { continue }
+                    by_size.push(KeyPath { key: st_res.len, path: full })
+                }
+            }
+        }
+    }
+
+    by_size.sort_by { a, b => cmp_u64(a.key, b.key) }
+    let groups: Vec<DupGroup> = []
+    let si: u64 = 0
+    while (si < by_size.len()) {
+        let sz = by_size[si].key
+        let sj = si + 1
+        while (sj < by_size.len() && by_size[sj].key == sz) {
+            sj += 1
+        }
+        if (sj - si >= 2) {
+            // Stage 2: partial 64 KiB prefix hash, grouped flatly.
+            let prefix_items: Vec<KeyPath> = Vec.with_capacity(sj - si)
+            for k in si..sj {
+                let p = by_size[k].path.clone()
+                let ph = try { hash_file_prefix(p, 65536)? } catch { std.sys.IoError { .. } => continue }
+                prefix_items.push(KeyPath { key: ph, path: p })
+            }
+            prefix_items.sort_by { a, b => cmp_u64(a.key, b.key) }
+            let pi: u64 = 0
+            while (pi < prefix_items.len()) {
+                let pk = prefix_items[pi].key
+                let pj = pi + 1
+                while (pj < prefix_items.len() && prefix_items[pj].key == pk) {
+                    pj += 1
+                }
+                if (pj - pi >= 2) {
+                    if (sz <= 65536) {
+                        let copy_paths: Vec<str> = Vec.with_capacity(pj - pi)
+                        for k in pi..pj { copy_paths.push(prefix_items[k].path.clone()) }
+                        groups.push(DupGroup { size: sz, hash: pk, paths: copy_paths })
+                    } else {
+                        // Stage 3: full content hash only for prefix-colliding files > 64 KiB.
+                        let full_items: Vec<KeyPath> = Vec.with_capacity(pj - pi)
+                        for k in pi..pj {
+                            let p = prefix_items[k].path.clone()
+                            let h = try { hash_file_full(p)? } catch { std.sys.IoError { .. } => continue }
+                            full_items.push(KeyPath { key: h, path: p })
+                        }
+                        full_items.sort_by { a, b => cmp_u64(a.key, b.key) }
+                        let fi: u64 = 0
+                        while (fi < full_items.len()) {
+                            let fh = full_items[fi].key
+                            let fj = fi + 1
+                            while (fj < full_items.len() && full_items[fj].key == fh) {
+                                fj += 1
+                            }
+                            if (fj - fi >= 2) {
+                                let copy_paths: Vec<str> = Vec.with_capacity(fj - fi)
+                                for k in fi..fj { copy_paths.push(full_items[k].path.clone()) }
+                                groups.push(DupGroup { size: sz, hash: fh, paths: copy_paths })
+                            }
+                            fi = fj
+                        }
+                    }
+                }
+                pi = pj
+            }
+        }
+        si = sj
+    }
+    groups.sort_by { a, b => cmp_u64(b.size, a.size) }
+    groups
+}
+
+// Pre-delete safety check (pattern from MTT-File-Manager-RUST):
+// verifies dup_path != keep_path, both are distinct regular files with identical size
+// and identical byte-for-byte contents before removing dup_path.
+pub fn delete_duplicate_safe(dup_path: str, keep_path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (dup_path == keep_path) { return false }
+    let st_dup = std.sys.Fs.lstat(dup_path)?
+    let st_keep = std.sys.Fs.lstat(keep_path)?
+    if (st_dup.kind != .File || st_keep.kind != .File) { return false }
+    if (st_dup.inode != 0 && st_dup.inode == st_keep.inode && st_dup.dev == st_keep.dev) {
+        // Hard links to the same inode: refuse to delete under "keep an independent copy" rule
+        return false
+    }
+    if (st_dup.len != st_keep.len) { return false }
+    if (!files_equal_bytes(dup_path, keep_path)?) { return false }
+    std.sys.Fs.remove(dup_path)?
+    true
+}
+
+pub fn compare_dirs_ex(left: str, right: str, verify_content: bool) -> Vec<CompareEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lrows = list_dir(left, true)?
+    let rrows = list_dir(right, true)?
+    let rmap: Map<str, FileRow> = Map.new()
+    for i in 0..rrows.len() {
+        if (rrows.get_view(i) is .Some(rr)) {
+            rmap.insert(rr.name.clone(), FileRow {
+                name: rr.name.clone(),
+                path: rr.path.clone(),
+                kind: rr.kind,
+                size: rr.size,
+                mtime_ns: rr.mtime_ns,
+            })
+        }
+    }
+    let out: Vec<CompareEntry> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..lrows.len() {
+        if (lrows.get_view(i) is .Some(lr)) {
+            seen.insert(lr.name.clone())
+            if (rmap.get_view(lr.name) is .Some(rr)) {
+                let status: CompareStatus = if (lr.size != rr.size) {
+                    .DiffSize
+                } else if (verify_content && lr.kind == .File && rr.kind == .File) {
+                    if (!files_equal_bytes(lr.path, rr.path)?) { .DiffContent } else { .Same }
+                } else if (lr.mtime_ns > rr.mtime_ns + 2000000000) {
+                    .NewerLeft
+                } else if (rr.mtime_ns > lr.mtime_ns + 2000000000) {
+                    .NewerRight
+                } else {
+                    .Same
+                }
+                out.push(CompareEntry {
+                    name: lr.name.clone(),
+                    status,
+                    left_size: lr.size,
+                    right_size: rr.size,
+                })
+            } else {
+                out.push(CompareEntry {
+                    name: lr.name.clone(),
+                    status: .OnlyLeft,
+                    left_size: lr.size,
+                    right_size: 0,
+                })
+            }
+        }
+    }
+    for i in 0..rrows.len() {
+        if (rrows.get_view(i) is .Some(rr)) {
+            if (!seen.contains(rr.name)) {
+                out.push(CompareEntry {
+                    name: rr.name.clone(),
+                    status: .OnlyRight,
+                    left_size: 0,
+                    right_size: rr.size,
+                })
+            }
+        }
+    }
+    out.sort_by { a, b => cmp_str(a.name, b.name) }
+    out
+}
+
+pub fn compare_dirs(left: str, right: str) -> Vec<CompareEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    compare_dirs_ex(left, right, false)?
+}
+
+fn collect_rel_files(root: str) -> Map<str, FileRow> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let map: Map<str, FileRow> = Map.new()
+    let stack: Vec<str> = [root.clone()]
+    while (!stack.is_empty()) {
+        let dir = stack.pop() catch { NotFound { .. } => break }
+        let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => continue }
+        for i in 0..entries.len() {
+            if (entries.get_view(i) is .Some(ev)) {
+                let full = std.path.join(dir, ev.name)
+                if (ev.kind == .Dir) {
+                    stack.push(full)
+                } else if (ev.kind == .File) {
+                    let st = try { std.sys.Fs.lstat(full)? } catch { std.sys.IoError { .. } => continue }
+                    let rel = std.path.relative(root, full)
+                    map.insert(rel.clone(), FileRow {
+                        name: rel,
+                        path: full,
+                        kind: ev.kind,
+                        size: st.len,
+                        mtime_ns: st.modified.ns,
+                    })
+                }
+            }
+        }
+    }
+    map
+}
+
+pub fn compare_dirs_recursive(left: str, right: str, verify_content: bool) -> Vec<CompareEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lmap = collect_rel_files(left)?
+    let rmap = collect_rel_files(right)?
+    let out: Vec<CompareEntry> = []
+    let seen: Set<str> = Set.new()
+    let lkeys = lmap.keys_view()
+    for i in 0..lkeys.len() {
+        let rel = lkeys[i]
+        seen.insert(rel.clone())
+        if (lmap.get_view(rel) is .Some(lr)) {
+            if (rmap.get_view(rel) is .Some(rr)) {
+                let status: CompareStatus = if (lr.size != rr.size) {
+                    .DiffSize
+                } else if (verify_content) {
+                    if (!files_equal_bytes(lr.path, rr.path)?) { .DiffContent } else { .Same }
+                } else if (lr.mtime_ns > rr.mtime_ns + 2000000000) {
+                    .NewerLeft
+                } else if (rr.mtime_ns > lr.mtime_ns + 2000000000) {
+                    .NewerRight
+                } else {
+                    .Same
+                }
+                out.push(CompareEntry {
+                    name: rel.clone(),
+                    status,
+                    left_size: lr.size,
+                    right_size: rr.size,
+                })
+            } else {
+                out.push(CompareEntry {
+                    name: rel.clone(),
+                    status: .OnlyLeft,
+                    left_size: lr.size,
+                    right_size: 0,
+                })
+            }
+        }
+    }
+    let rkeys = rmap.keys_view()
+    for i in 0..rkeys.len() {
+        let rel = rkeys[i]
+        if (!seen.contains(rel)) {
+            if (rmap.get_view(rel) is .Some(rr)) {
+                out.push(CompareEntry {
+                    name: rel.clone(),
+                    status: .OnlyRight,
+                    left_size: 0,
+                    right_size: rr.size,
+                })
+            }
+        }
+    }
+    out.sort_by { a, b => cmp_str(a.name, b.name) }
+    out
+}
+
+fn expand_seq_tokens(tpl: str, seq: u64) -> str {
+    let s1 = tpl.replace("{0001}", format_seq(seq, 4))
+    let s2 = s1.replace("{001}", format_seq(seq, 3))
+    s2.replace("{n}", "${seq}")
+}
+
+fn regex_replace_with(m: regex.Matcher, text: str, repl: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    if (m.find_bytes_at(bytes.view_of(), 0) is .Some(sp)) {
+        let out = std.bytes.Bytes.new()
+        out.push_bytes(bytes.view_of()[0..sp.lo])
+        out.push_str(repl)
+        out.push_bytes(bytes.view_of()[sp.hi..bytes.len()])
+        return out.to_str() ?? text.clone()
+    }
+    text.clone()
+}
+
+pub fn bulk_rename_plan_ex(dir: str, find: str, repl: str, prefix: str, suffix: str, regex_pat: str, use_seq: bool) -> Vec<RenameOp> needs { std.sys.Fs } fails { std.sys.IoError, regex.Refused } {
+    let entries = std.sys.Fs.list(dir)?
+    let ops: Vec<RenameOp> = []
+    let use_regex = !regex_pat.is_empty()
+    let compiled: Option<regex.Matcher> = if (use_regex) {
+        let opts = regex.CompileOptions {}
+        .Some(regex.Matcher.compile(regex_pat, opts)?)
+    } else {
+        .None
+    }
+    let has_find = !find.is_empty()
+    let repl_owned = repl.clone()
+    let seq: u64 = 1
+    for i in 0..entries.len() {
+        if (entries.get_view(i) is .Some(ev)) {
+            let name = ev.name.clone()
+            let r_val = if (use_seq) { expand_seq_tokens(repl, seq) } else { repl_owned }
+            let updated = if (compiled is .Some(m)) {
+                regex_replace_with(m, name, r_val)
+            } else if (has_find) {
+                name.replace(find, r_val)
+            } else {
+                name.clone()
+            }
+            let next = if (use_seq) {
+                let pfx = expand_seq_tokens(prefix, seq)
+                let sfx = expand_seq_tokens(suffix, seq)
+                "${pfx}${updated}${sfx}"
+            } else {
+                "${prefix}${updated}${suffix}"
+            }
+            if (next != name && is_safe_entry_name(next)) {
+                ops.push(RenameOp { dir: dir.clone(), from_name: name, to_name: next })
+                seq += 1
+            }
+        }
+    }
+    ops
+}
+
+pub fn bulk_rename_plan(dir: str, find: str, repl: str, prefix: str, suffix: str) -> Vec<RenameOp> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { bulk_rename_plan_ex(dir, find, repl, prefix, suffix, "", false)? } catch {
+        regex.Refused { .. } => [],
+        _ => ?,
+    }
+}
+
+pub fn organize_plan_ex(dir: str, ext: str, contains: str, min_bytes: u64, target_subdir: str) -> Vec<OrganizeOp> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (!is_safe_rel_path(target_subdir)) {
+        fail std.sys.IoError { kind: .Invalid, path: target_subdir.clone() }
+    }
+    let entries = std.sys.Fs.list(dir)?
+    let ops: Vec<OrganizeOp> = []
+    let dest_dir = std.path.join(dir, target_subdir)
+    for i in 0..entries.len() {
+        if (entries.get_view(i) is .Some(ev)) {
+            if (ev.kind != .File) { continue }
+            let name = ev.name.clone()
+            if (!ext.is_empty() && file_ext(name) != ext) { continue }
+            if (!contains.is_empty() && !name.contains(contains)) { continue }
+            let from_path = std.path.join(dir, name)
+            if (min_bytes > 0) {
+                let st = try { std.sys.Fs.lstat(from_path)? } catch { std.sys.IoError { .. } => continue }
+                if (st.len < min_bytes) { continue }
+            }
+            let to_path = std.path.join(dest_dir, name)
+            if (!std.sys.Fs.exists(to_path)?) {
+                ops.push(OrganizeOp { from_path, to_path })
+            }
+        }
+    }
+    ops
+}
+
+pub fn organize_plan(dir: str, ext: str, target_subdir: str) -> Vec<OrganizeOp> needs { std.sys.Fs } fails { std.sys.IoError } {
+    organize_plan_ex(dir, ext, "", 0, target_subdir)?
+}
+
+pub fn preview_file(path: str, max_lines: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 65536)?
+    let text = try { data.to_str()? } catch { std.Malformed { .. } => {
+        return "[binary file, ${format_bytes(data.len())} read]"
+    }}
+    let safe_text = sanitize_terminal_text(text)
+    let lines = safe_text.lines()
+    let lim = if (max_lines == 0 || max_lines > lines.len()) { lines.len() } else { max_lines }
+    let out = std.bytes.Bytes.new()
+    for i in 0..lim {
+        if (lines.get_view(i) is .Some(ln)) {
+            let num = i + 1
+            out.push_str("${num} | ${ln}\n")
+        }
+    }
+    if (lines.len() > lim) {
+        let rem = lines.len() - lim
+        out.push_str("... (${rem} more lines)\n")
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "[preview decode error]" }
+}
+
+pub fn preview_path(path: str, max_lines: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    if (st.kind != .Dir) {
+        return preview_file(path, max_lines)?
+    }
+    let rows = list_dir(path, true)?
+    sort_rows(mut rows, .Name, false)
+    let dirs: u64 = 0
+    let files: u64 = 0
+    let total_bytes: u64 = 0
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if (r.kind == .Dir) { dirs += 1 }
+        else if (r.kind == .File) { files += 1; total_bytes += r.size }
+    }
+    let lim = if (max_lines == 0 || max_lines > rows.len()) { rows.len() } else { max_lines }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[dir] ${path}  (${dirs} dirs, ${files} files, ${format_bytes(total_bytes)})\n")
+    for i in 0..lim {
+        let r = rows[i]
+        let tag = if (r.kind == .Dir) { "DIR " } else { "FILE" }
+        let safe_name = sanitize_terminal_text(r.name)
+        out.push_str("  ${tag}  ${format_bytes(r.size)}  ${safe_name}\n")
+    }
+    if (rows.len() > lim) {
+        let rem = rows.len() - lim
+        out.push_str("  ... (${rem} more entries)\n")
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "[dir preview decode error]" }
+}
+
+pub fn zip_list_entries(archive_path: str) -> Vec<ArchiveEntryRow> needs { std.sys.Fs } fails { std.sys.IoError, zip.Error } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(archive_path, DEFAULT_MAX_EXTRACT_BYTES)?
+    let arch = zip.Archive.from_bytes(data.view_of())?
+    let entries = arch.entries()
+    let out: Vec<ArchiveEntryRow> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let is_dir = e.path.ends_with("/")
+        out.push(ArchiveEntryRow { path: e.path.clone(), size: e.uncompressed_size, is_dir })
+    }
+    out
+}
+
+pub fn zip_create_from_dir(archive_path: str, src_dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, zip.Error } {
+    let arch = zip.Archive.new()
+    let count: u64 = 0
+    let stack: Vec<str> = [src_dir.clone()]
+    while (!stack.is_empty()) {
+        let cur = stack.pop() catch { NotFound { .. } => break }
+        let entries = std.sys.Fs.list(cur)?
+        for i in 0..entries.len() {
+            if (entries.get_view(i) is .Some(ev)) {
+                let full = std.path.join(cur, ev.name)
+                let rel = std.path.relative(src_dir, full)
+                if (ev.kind == .Dir) {
+                    stack.push(full)
+                } else if (ev.kind == .File) {
+                    let bytes = std.sys.Fs.read_regular_bounded_nofollow(full, DEFAULT_MAX_EXTRACT_BYTES)?
+                    arch.put(rel, bytes.view_of(), .Deflated)?
+                    count += 1
+                }
+            }
+        }
+    }
+    let raw = arch.to_bytes()
+    std.sys.Fs.write_atomic(archive_path, raw.view_of())?
+    count
+}
+
+pub fn zip_extract_to_bounded(archive_path: str, dst_dir: str, max_total_bytes: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, zip.Error } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(archive_path, DEFAULT_MAX_EXTRACT_BYTES)?
+    let arch = zip.Archive.from_bytes(data.view_of())?
+    let opts = zip.Options.default()
+    let entries = arch.entries()
+    std.sys.Fs.make_dir_all(dst_dir)?
+    let count: u64 = 0
+    let total_extracted: u64 = 0
+    for i in 0..entries.len() {
+        let rel = entries[i].path.clone()
+        if (!is_safe_rel_path(rel)) {
+            continue
+        }
+        let target = std.path.join(dst_dir, rel)
+        if (rel.ends_with("/")) {
+            std.sys.Fs.make_dir_all(target)?
+        } else {
+            let expected = entries[i].uncompressed_size
+            if (expected > max_total_bytes || total_extracted + expected > max_total_bytes) {
+                continue
+            }
+            let parent_dir = std.path.parent(target) catch { NotFound { .. } => "" }
+            if (!parent_dir.is_empty()) {
+                std.sys.Fs.make_dir_all(parent_dir)?
+            }
+            let bytes = arch.bytes_at(i, opts)?
+            if (bytes.len() > max_total_bytes || total_extracted + bytes.len() > max_total_bytes) {
+                continue
+            }
+            std.sys.Fs.write_atomic(target, bytes.view_of())?
+            total_extracted += bytes.len()
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn zip_extract_to(archive_path: str, dst_dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, zip.Error } {
+    zip_extract_to_bounded(archive_path, dst_dir, DEFAULT_MAX_EXTRACT_BYTES)?
+}
+
+// Rebuilds a ZIP archive replacing or adding a single safe relative entry.
+// Returns the serialized archive bytes so callers commit via atomic_write_safe (O_CREAT|O_EXCL|O_NOFOLLOW).
+pub fn zip_update_bytes(archive_path: str, entry_name: str, src_file: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, zip.Error } {
+    if (!is_safe_rel_path(entry_name) || entry_name.ends_with("/")) {
+        fail std.sys.IoError { kind: .Invalid, path: entry_name.clone() }
+    }
+    let replacement = std.sys.Fs.read_regular_bounded_nofollow(src_file, DEFAULT_MAX_EXTRACT_BYTES)?
+    let out_arch = zip.Archive.new()
+    if (std.sys.Fs.exists(archive_path)?) {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(archive_path, DEFAULT_MAX_EXTRACT_BYTES)?
+        let in_arch = zip.Archive.from_bytes(data.view_of())?
+        let opts = zip.Options.default()
+        let entries = in_arch.entries()
+        let total: u64 = 0
+        for i in 0..entries.len() {
+            let rel = entries[i].path.clone()
+            if (rel == entry_name || !is_safe_rel_path(rel) || rel.ends_with("/")) {
+                continue
+            }
+            let b = in_arch.bytes_at(i, opts)?
+            if (b.len() > DEFAULT_MAX_EXTRACT_BYTES || total + b.len() > DEFAULT_MAX_EXTRACT_BYTES) {
+                fail std.sys.IoError { kind: .Invalid, path: archive_path.clone() }
+            }
+            out_arch.put(rel, b.view_of(), .Deflated)?
+            total += b.len()
+        }
+    }
+    out_arch.put(entry_name, replacement.view_of(), .Deflated)?
+    out_arch.to_bytes()
+}
+
+pub fn tar_list_entries(archive_path: str) -> Vec<ArchiveEntryRow> needs { std.sys.Fs } fails { std.sys.IoError, tar.Error } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(archive_path, DEFAULT_MAX_EXTRACT_BYTES)?
+    let r = tar.Reader.new()
+    r.push(data.view_of())
+    r.finish()
+    let out: Vec<ArchiveEntryRow> = []
+    while (true) {
+        let step = r.next()?
+        match step {
+            .Entry { header } => {
+                let is_dir = header.kind == .Directory
+                out.push(ArchiveEntryRow { path: header.path.clone(), size: header.size, is_dir })
+            },
+            .Data { .. } => {
+                let _ = r.skip_data()
+            },
+            .EntryEnd => {},
+            .End => break,
+            .NeedMore => break,
+        }
+    }
+    out
+}
+
+pub fn tar_create_from_dir(archive_path: str, src_dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, tar.Error } {
+    let w = tar.Writer.new()
+    let buf: Vec<u8> = []
+    let count: u64 = 0
+    let stack: Vec<str> = [src_dir.clone()]
+    while (!stack.is_empty()) {
+        let cur = stack.pop() catch { NotFound { .. } => break }
+        let entries = std.sys.Fs.list(cur)?
+        for i in 0..entries.len() {
+            if (entries.get_view(i) is .Some(ev)) {
+                let full = std.path.join(cur, ev.name)
+                let rel = std.path.relative(src_dir, full)
+                if (ev.kind == .Dir) {
+                    stack.push(full)
+                } else if (ev.kind == .File) {
+                    let bytes = std.sys.Fs.read_regular_bounded_nofollow(full, DEFAULT_MAX_EXTRACT_BYTES)?
+                    let h = tar.Header.file(rel, bytes.len())
+                    w.write_entry(h, bytes.view_of(), mut buf)?
+                    count += 1
+                }
+            }
+        }
+    }
+    w.finish(mut buf)?
+    std.sys.Fs.write_atomic(archive_path, buf.view_of())?
+    count
+}
+
+pub fn tar_extract_to_bounded(archive_path: str, dst_dir: str, max_total_bytes: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, tar.Error } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(archive_path, DEFAULT_MAX_EXTRACT_BYTES)?
+    let r = tar.Reader.new()
+    r.push(data.view_of())
+    r.finish()
+    std.sys.Fs.make_dir_all(dst_dir)?
+    let count: u64 = 0
+    let total_extracted: u64 = 0
+    let cur_path = ""
+    let cur_is_file = false
+    let cur_safe = false
+    let cur_buf = std.bytes.Bytes.new()
+    while (true) {
+        let step = r.next()?
+        match step {
+            .Entry { header } => {
+                cur_buf.clear()
+                let rel = header.path.clone()
+                cur_safe = is_safe_rel_path(rel)
+                cur_is_file = header.kind == .Regular
+                cur_path = if (cur_safe) { std.path.join(dst_dir, rel) } else { "" }
+                if (cur_safe && header.kind == .Directory) {
+                    std.sys.Fs.make_dir_all(cur_path)?
+                }
+            },
+            .Data { at, len } => {
+                if (cur_safe && cur_is_file && total_extracted + cur_buf.len() + len <= max_total_bytes) {
+                    let buf = r.buffer()
+                    cur_buf.push_bytes(buf[at..at + len])
+                }
+            },
+            .EntryEnd => {
+                if (cur_safe && cur_is_file && !cur_path.is_empty()) {
+                    let parent_dir = std.path.parent(cur_path) catch { NotFound { .. } => "" }
+                    if (!parent_dir.is_empty()) {
+                        std.sys.Fs.make_dir_all(parent_dir)?
+                    }
+                    std.sys.Fs.write_atomic(cur_path, cur_buf.view_of())?
+                    total_extracted += cur_buf.len()
+                    count += 1
+                }
+                cur_is_file = false
+                cur_safe = false
+            },
+            .End => break,
+            .NeedMore => break,
+        }
+    }
+    count
+}
+
+pub fn tar_extract_to(archive_path: str, dst_dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, tar.Error } {
+    tar_extract_to_bounded(archive_path, dst_dir, DEFAULT_MAX_EXTRACT_BYTES)?
+}
+
+pub fn files_equal_bytes(a_path: str, b_path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sa = std.sys.Fs.lstat(a_path)?
+    let sb = std.sys.Fs.lstat(b_path)?
+    if (sa.kind != .File || sb.kind != .File) { return false }
+    if (sa.len != sb.len) { return false }
+    if (sa.len == 0) { return true }
+    let fa = std.sys.Fs.open(a_path, .Read)?
+    let fb = try { std.sys.Fs.open(b_path, .Read)? } catch { e => {
+        std.sys.Fs.close_quiet(move fa)
+        fail e
+    }}
+    let buf_a = std.bytes.Bytes.with_capacity(65536)
+    let buf_b = std.bytes.Bytes.with_capacity(65536)
+    let equal = true
+    while (true) {
+        buf_a.clear()
+        buf_b.clear()
+        let na = try { std.sys.Fs.read_some(fa, mut buf_a)? } catch { e => {
+            std.sys.Fs.close_quiet(move fa)
+            std.sys.Fs.close_quiet(move fb)
+            fail e
+        }}
+        let nb = try { std.sys.Fs.read_some(fb, mut buf_b)? } catch { e => {
+            std.sys.Fs.close_quiet(move fa)
+            std.sys.Fs.close_quiet(move fb)
+            fail e
+        }}
+        if (na != nb) {
+            equal = false
+            break
+        }
+        if (na == 0) { break }
+        for i in 0..na {
+            if (buf_a.byte(i) != buf_b.byte(i)) {
+                equal = false
+                break
+            }
+        }
+        if (!equal) { break }
+    }
+    std.sys.Fs.close_quiet(move fa)
+    std.sys.Fs.close_quiet(move fb)
+    equal
+}
+
+pub struct ExtStatRow {
+    pub ext: str,
+    pub count: u64,
+    pub bytes: u64,
+}
+
+pub fn ext_stats(root: str) -> Vec<ExtStatRow> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let counts: Map<str, u64> = Map.new()
+    let totals: Map<str, u64> = Map.new()
+    let stack: Vec<str> = [root.clone()]
+    while (!stack.is_empty()) {
+        let dir = stack.pop() catch { NotFound { .. } => break }
+        let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => continue }
+        for i in 0..entries.len() {
+            if (entries.get_view(i) is .Some(ev)) {
+                let full = std.path.join(dir, ev.name)
+                if (ev.kind == .Dir) {
+                    stack.push(full)
+                } else if (ev.kind == .File) {
+                    let ext = file_ext(ev.name)
+                    let key = if (ext.is_empty()) { "(none)" } else { ext }
+                    let st = try { std.sys.Fs.lstat(full)? } catch { std.sys.IoError { .. } => continue }
+                    counts.insert(key.clone(), (counts.lookup(key) ?? 0) + 1)
+                    totals.insert(key.clone(), (totals.lookup(key) ?? 0) + st.len)
+                }
+            }
+        }
+    }
+    let out: Vec<ExtStatRow> = []
+    let keys = counts.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        out.push(ExtStatRow {
+            ext: k.clone(),
+            count: counts.lookup(k) ?? 0,
+            bytes: totals.lookup(k) ?? 0,
+        })
+    }
+    out.sort_by { a, b => cmp_u64(b.bytes, a.bytes) }
+    out
+}
+
+pub fn find_empty(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    let stack: Vec<str> = [root.clone()]
+    while (!stack.is_empty()) {
+        let dir = stack.pop() catch { NotFound { .. } => break }
+        let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => continue }
+        if (entries.is_empty() && dir != root) {
+            out.push(dir.clone())
+            continue
+        }
+        for i in 0..entries.len() {
+            if (entries.get_view(i) is .Some(ev)) {
+                let full = std.path.join(dir, ev.name)
+                if (ev.kind == .Dir) {
+                    stack.push(full)
+                } else if (ev.kind == .File) {
+                    let st = try { std.sys.Fs.lstat(full)? } catch { std.sys.IoError { .. } => continue }
+                    if (st.len == 0) {
+                        out.push(full)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+

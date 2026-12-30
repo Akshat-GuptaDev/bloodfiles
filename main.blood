@@ -1,0 +1,1595 @@
+namespace bloodfiles
+
+// bloodfiles v0.3: a fast rustyfiles-inspired dual-pane file manager in Blood.
+// Run `bloodfiles` (no args) or `bloodfiles shell` for the interactive workspace,
+// or invoke any subcommand directly.
+
+fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let msg = """
+bloodfiles v1.1 - fast rustyfiles-inspired file manager in Blood
+
+Interactive Workspace:
+  bloodfiles [shell [dir]]
+  panes <left_dir> <right_dir> [--limit N]
+
+Direct Commands:
+  ls <dir|archive> [--sort name|size|kind|mtime] [--reverse] [--no-stat] [--git]
+                   [--ext E] [--min-size N] [--max-size N] [--tag C] [--limit N]
+  search <dir> <query> [--depth N] [--limit N]
+  fuzzy <dir> <query> [--limit N]
+  index build <dir> | index search <query> [--fuzzy] [--limit N]
+  preview <file|dir> [--lines N]
+  copy <src> <dst> [--on-conflict replace|skip|keep-both] [--verify] [--threads N]
+  move <src> <dst>
+  rename <path> <new_name>
+  bulk-rename <dir> [--find S | --regex R] [--replace T] [--prefix P] [--suffix S] [--seq] [--apply]
+  compare <left_dir> <right_dir> [--content] [--recursive]
+  du <dir> [--top N] [--chart]
+  dups <dir>
+  dedup-rm <dup_path> <keep_path>
+  organize <dir> [--ext E] [--contains S] [--min-size N] --to <subdir> [--apply]
+  zip list <file.zip> | create <file.zip> <src_dir> | extract <file.zip> <dst_dir> | update <file.zip> <entry> <src_file>
+  tar list <file.tar> | create <file.tar> <src_dir> | extract <file.tar> <dst_dir>
+  targz list <file.tar.gz> | create <file.tar.gz> <src_dir> | extract <file.tar.gz> <dst_dir>
+  trash <path> | trash-list | trash-restore <name> | trash-empty
+  tag <path> <color|clear> | tags
+  bookmark add <name> <path> | bookmark list | bookmark rm <name>
+  palette <query> [--limit N]
+  checksum <file> | stats <dir> | find-empty <dir>
+  undo | redo | session save | session load
+  rm <path> [--threads N]
+  bench <dir> [--copy-to <dst>] [--query <q>] [--threads N] [--all]
+  version
+"""
+    std.sys.Stdio.write_out(msg)?
+}
+
+fn print_shell_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let msg = """
+Interactive Commands (dual-pane + tabs + archives + persistent undo/redo):
+  ls [dir]                               List active pane (or zip/tar archive!)
+  panes [limit]                          Side-by-side dual-pane view
+  cd <dir|archive.zip|archive.tar|..>    Change folder or step into an archive
+  pane [left|right|toggle]               Switch active pane
+  tab list | tab new <dir> | tab <idx>   Manage tabs
+  search <query> | fuzzy <query>         Substring or ranked fuzzy search
+  index build | index <query>            Persistent name index search
+  preview <file|dir> [lines]             Quick Look preview (files & folders)
+  compare [--content] [--recursive]      Compare left & right panes
+  copy <src> <dst> | cp-other <name>     Fast buffered copy
+  move <src> <dst> | mv-other <name>     Move (undoable & persisted)
+  rename <name> <new_name>               Rename in active pane (undoable & persisted)
+  trash <name> | trash-list | trash-restore <name> | trash-empty
+  palette <query>                        Fuzzy command & bookmark palette
+  undo | redo                            Persistent undo / redo
+  session save | session load            Save / restore open tabs & panes
+  du [top_n] [--chart] | dups            Disk usage (+ bar chart) & duplicate finder
+  tag <name> <color|clear> | tags        Color tags
+  bookmark add|list|rm ...               Pinned places
+  rm <name>                              Remove file or folder tree
+  help | quit
+"""
+    std.sys.Stdio.write_out(msg)?
+}
+
+fn pad_right(s: str, width: u64) -> str {
+    if (s.len() >= width) {
+        return s[0..width].clone()
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(s)
+    let rem = width - s.len()
+    for _ in 0..rem {
+        out.push_byte(' ')
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+fn print_rows(rows: [FileRow], with_stat: bool, limit: u64, tags: Map<str, str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let total = rows.len()
+    let shown = if (limit > 0 && limit < total) { limit } else { total }
+    for j in 0..shown {
+        let r = rows[j]
+        out.push_str(kind_label(r.kind))
+        out.push_str("  ")
+        if (with_stat) {
+            out.push_str(format_bytes(r.size))
+            out.push_str("  ")
+        }
+        if (tags.get_view(r.path) is .Some(c)) {
+            let badge = tag_color_ansi(c)
+            if (!badge.is_empty()) {
+                out.push_str(badge)
+                out.push_byte(' ')
+            }
+        }
+        out.push_str(r.name)
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+fn render_dual_panes(left_dir: str, right_dir: str, active_pane: u8, limit: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let lrows = if (is_archive_path(left_dir)) { [] } else { list_dir(left_dir, true)? }
+    let rrows = if (is_archive_path(right_dir)) { [] } else { list_dir(right_dir, true)? }
+    let lmark = if (active_pane == 0) { "*" } else { " " }
+    let rmark = if (active_pane == 1) { "*" } else { " " }
+    let lh = pad_right("${lmark} L: ${left_dir} (${lrows.len()})", 40)
+    let rh = pad_right("${rmark} R: ${right_dir} (${rrows.len()})", 40)
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("+------------------------------------------+------------------------------------------+\n")
+    out.push_str("| ${lh} | ${rh} |\n")
+    out.push_str("+------------------------------------------+------------------------------------------+\n")
+
+    let max_n = if (lrows.len() > rrows.len()) { lrows.len() } else { rrows.len() }
+    let shown = if (limit > 0 && limit < max_n) { limit } else { max_n }
+    for i in 0..shown {
+        let lcell = if (i < lrows.len()) {
+            let r = lrows[i]
+            let tag = if (r.kind == .Dir) { "/" } else { "" }
+            pad_right("${r.name}${tag} (${format_bytes(r.size)})", 40)
+        } else {
+            pad_right("", 40)
+        }
+        let rcell = if (i < rrows.len()) {
+            let r = rrows[i]
+            let tag = if (r.kind == .Dir) { "/" } else { "" }
+            pad_right("${r.name}${tag} (${format_bytes(r.size)})", 40)
+        } else {
+            pad_right("", 40)
+        }
+        out.push_str("| ${lcell} | ${rcell} |\n")
+    }
+    out.push_str("+------------------------------------------+------------------------------------------+\n")
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+fn cmd_ls(args: [str], tags: Map<str, str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, zip.Error, tar.Error, std.compress.gzip.Error } {
+    if (args.len() < 2) {
+        std.sys.Stdio.eprintln("usage: bloodfiles ls <dir|archive> [--sort name|size|kind|mtime] [--reverse] [--no-stat] [--limit N] [--git]")
+        return
+    }
+    let dir = args[1]
+    if (is_targz_path(dir) || is_archive_path(dir)) {
+        let arows = if (is_targz_path(dir)) { targz_list_entries(dir)? }
+            else if (file_ext(dir) == "zip") { zip_list_entries(dir)? }
+            else { tar_list_entries(dir)? }
+        let out = std.bytes.Bytes.new()
+        for i in 0..arows.len() {
+            if (arows.get_view(i) is .Some(r)) {
+                let kind = if (r.is_dir) { "DIR " } else { "FILE" }
+                out.push_str("${kind}  ${format_bytes(r.size)}  ${r.path}\n")
+            }
+        }
+        out.push_str("--- ${arows.len()} archive entries ---\n")
+        std.sys.Stdio.write_out(out.view_of())?
+        return
+    }
+    let by: SortBy = .Name
+    let reverse = false
+    let with_stat = true
+    let show_git = false
+    let filter_ext = ""
+    let filter_tag = ""
+    let min_size: u64 = 0
+    let max_size: u64 = 0
+    let limit: u64 = 0
+    let i: u64 = 2
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--sort" && i + 1 < args.len()) { by = parse_sort(args[i + 1]); i += 2 }
+        else if (a == "--reverse" || a == "-r") { reverse = true; i += 1 }
+        else if (a == "--no-stat") { with_stat = false; i += 1 }
+        else if (a == "--git") { show_git = true; i += 1 }
+        else if (a == "--ext" && i + 1 < args.len()) { filter_ext = args[i + 1]; i += 2 }
+        else if (a == "--tag" && i + 1 < args.len()) { filter_tag = args[i + 1]; i += 2 }
+        else if (a == "--min-size" && i + 1 < args.len()) { min_size = std.num.parse_u64(args[i + 1]) ?? 0; i += 2 }
+        else if (a == "--max-size" && i + 1 < args.len()) { max_size = std.num.parse_u64(args[i + 1]) ?? 0; i += 2 }
+        else if (a == "--limit" && i + 1 < args.len()) { limit = std.num.parse_u64(args[i + 1]) ?? 0; i += 2 }
+        else { i += 1 }
+    }
+    if (min_size > 0 || max_size > 0) {
+        with_stat = true
+    }
+    let has_filter = !filter_ext.is_empty() || !filter_tag.is_empty() || min_size > 0 || max_size > 0
+    let t0 = std.perf.now_ns()
+    let raw_rows = list_dir(dir, with_stat)?
+    let rows: Vec<FileRow> = if (!has_filter) {
+        raw_rows
+    } else {
+        let kept: Vec<FileRow> = []
+        for j in 0..raw_rows.len() {
+            let r = raw_rows[j]
+            if (!filter_ext.is_empty() && file_ext(r.name) != filter_ext) { continue }
+            if (min_size > 0 && r.size < min_size) { continue }
+            if (max_size > 0 && r.size > max_size) { continue }
+            if (!filter_tag.is_empty()) {
+                let tval = tags.lookup(r.path) ?? ""
+                if (tval != filter_tag) { continue }
+            }
+            kept.push(FileRow { name: r.name.clone(), path: r.path.clone(), kind: r.kind, size: r.size, mtime_ns: r.mtime_ns })
+        }
+        kept
+    }
+    let t1 = std.perf.now_ns()
+    sort_rows(mut rows, by, reverse)
+    let t2 = std.perf.now_ns()
+
+    if (show_git) {
+        let gmap = git_status_map(dir)
+        let out = std.bytes.Bytes.new()
+        let total = rows.len()
+        let shown = if (limit > 0 && limit < total) { limit } else { total }
+        for j in 0..shown {
+            let r = rows[j]
+            let gbadge = gmap.lookup(r.name) ?? "   "
+            out.push_str("${kind_label(r.kind)}  ${gbadge}  ")
+            if (with_stat) {
+                out.push_str(format_bytes(r.size))
+                out.push_str("  ")
+            }
+            out.push_str(r.name)
+            out.push_byte('\n')
+        }
+        std.sys.Stdio.write_out(out.view_of())?
+    } else {
+        print_rows(rows.view_of(), with_stat, limit, tags)?
+    }
+    std.sys.Stdio.write_out("--- ${rows.len()} entries (list ${format_ms(t1 - t0)}, sort ${format_ms(t2 - t1)}, total ${format_ms(t2 - t0)}) ---\n")?
+}
+
+fn cmd_panes(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() < 3) {
+        std.sys.Stdio.eprintln("usage: bloodfiles panes <left_dir> <right_dir> [--limit N]")
+        return
+    }
+    let limit: u64 = 20
+    if (args.len() >= 5 && args[3] == "--limit") {
+        limit = std.num.parse_u64(args[4]) ?? 20
+    }
+    render_dual_panes(args[1], args[2], 0, limit)?
+}
+
+fn cmd_search(args: [str]) needs { std.sys.Fs, std.sys.Stdio, NativeCopy } fails { std.sys.IoError, std.os.Errno } {
+    if (args.len() < 3) {
+        std.sys.Stdio.eprintln("usage: bloodfiles search <dir> <query> [--depth N] [--limit N]")
+        return
+    }
+    let limit: u64 = 0
+    let max_depth: u64 = 0
+    let i: u64 = 3
+    while (i < args.len()) {
+        if (args[i] == "--limit" && i + 1 < args.len()) { limit = std.num.parse_u64(args[i + 1]) ?? 0; i += 2 }
+        else if (args[i] == "--depth" && i + 1 < args.len()) { max_depth = std.num.parse_u64(args[i + 1]) ?? 0; i += 2 }
+        else { i += 1 }
+    }
+    let t0 = std.perf.now_ns()
+    if (max_depth > 0) {
+        let hits = search_tree_depth(args[1], args[2], limit, max_depth)?
+        let t1 = std.perf.now_ns()
+        let out = std.bytes.Bytes.new()
+        for j in 0..hits.len() {
+            if (hits.get_view(j) is .Some(h)) {
+                out.push_str(h)
+                out.push_byte('\n')
+            }
+        }
+        out.push_str("--- ${hits.len()} matches (${format_ms(t1 - t0)}) ---\n")
+        std.sys.Stdio.write_out(out.view_of())?
+        return
+    }
+    let res = search_tree_native(args[1], args[2], limit)?
+    let t1 = std.perf.now_ns()
+    if (!res.text.is_empty()) {
+        std.sys.Stdio.write_out(res.text)?
+    }
+    std.sys.Stdio.write_out("--- ${res.hits} matches (${format_ms(t1 - t0)}) ---\n")?
+}
+
+fn cmd_fuzzy(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() < 3) {
+        std.sys.Stdio.eprintln("usage: bloodfiles fuzzy <dir> <query> [--limit N]")
+        return
+    }
+    let limit: u64 = 25
+    if (args.len() >= 5 && args[3] == "--limit") { limit = std.num.parse_u64(args[4]) ?? 25 }
+    let t0 = std.perf.now_ns()
+    let hits = fuzzy_search(args[1], args[2], limit)?
+    let t1 = std.perf.now_ns()
+    let out = std.bytes.Bytes.new()
+    for j in 0..hits.len() {
+        if (hits.get_view(j) is .Some(h)) {
+            out.push_str(h)
+            out.push_byte('\n')
+        }
+    }
+    out.push_str("--- ${hits.len()} fuzzy matches (${format_ms(t1 - t0)}) ---\n")
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+fn cmd_index(args: [str], state_dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() < 3) {
+        std.sys.Stdio.eprintln("usage: bloodfiles index build <dir> | index search <query> [--fuzzy] [--limit N]")
+        return
+    }
+    std.sys.Fs.make_dir_all(state_dir)?
+    let idx_path = default_index_path(state_dir)
+    if (args[1] == "build") {
+        let t0 = std.perf.now_ns()
+        let count = build_name_index(args[2], idx_path)?
+        let t1 = std.perf.now_ns()
+        std.sys.Stdio.write_out("indexed ${count} paths to ${idx_path} in ${format_ms(t1 - t0)}\n")?
+    } else if (args[1] == "search") {
+        let use_fuzzy = false
+        let limit: u64 = 25
+        let i: u64 = 3
+        while (i < args.len()) {
+            if (args[i] == "--fuzzy") { use_fuzzy = true; i += 1 }
+            else if (args[i] == "--limit" && i + 1 < args.len()) { limit = std.num.parse_u64(args[i + 1]) ?? 25; i += 2 }
+            else { i += 1 }
+        }
+        let t0 = std.perf.now_ns()
+        let hits = search_name_index(idx_path, args[2], limit, use_fuzzy)?
+        let t1 = std.perf.now_ns()
+        let out = std.bytes.Bytes.new()
+        for j in 0..hits.len() {
+            if (hits.get_view(j) is .Some(h)) {
+                out.push_str(h)
+                out.push_byte('\n')
+            }
+        }
+        out.push_str("--- ${hits.len()} indexed matches (${format_ms(t1 - t0)}) ---\n")
+        std.sys.Stdio.write_out(out.view_of())?
+    }
+}
+
+fn cmd_preview(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() < 2) {
+        std.sys.Stdio.eprintln("usage: bloodfiles preview <file|dir> [--lines N]")
+        return
+    }
+    let lines: u64 = 40
+    if (args.len() >= 4 && args[2] == "--lines") { lines = std.num.parse_u64(args[3]) ?? 40 }
+    std.sys.Stdio.write_out(preview_path(args[1], lines)?)?
+}
+
+fn cmd_copy(args: [str]) needs { std.sys.Fs, std.sys.Stdio, NativeCopy } fails { std.sys.IoError, std.os.Errno } {
+    if (args.len() < 3) {
+        std.sys.Stdio.eprintln("usage: bloodfiles copy <src> <dst> [--on-conflict replace|skip|keep-both] [--verify] [--threads N]")
+        return
+    }
+    let policy: ConflictPolicy = .Replace
+    let verify = false
+    let threads: u64 = 4
+    let i: u64 = 3
+    while (i < args.len()) {
+        if (args[i] == "--on-conflict" && i + 1 < args.len()) { policy = parse_conflict(args[i + 1]); i += 2 }
+        else if (args[i] == "--verify") { verify = true; i += 1 }
+        else if (args[i] == "--threads" && i + 1 < args.len()) { threads = std.num.parse_u64(args[i + 1]) ?? 4; i += 2 }
+        else { i += 1 }
+    }
+    let t0 = std.perf.now_ns()
+    let stats = if (policy == .Replace && !verify) {
+        copy_tree_native(args[1], args[2], threads)?
+    } else {
+        copy_tree_ex(args[1], args[2], policy, verify)?
+    }
+    let t1 = std.perf.now_ns()
+    let extra = if (verify) { ", ${stats.verified} verified" } else { "" }
+    std.sys.Stdio.write_out("copied ${stats.files} files, ${stats.dirs} dirs, ${stats.skipped} skipped (${format_bytes(stats.bytes)}${extra}) in ${format_ms(t1 - t0)}\n")?
+}
+
+fn cmd_move(args: [str], mut ws: Workspace) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() < 3) {
+        std.sys.Stdio.eprintln("usage: bloodfiles move <src> <dst>")
+        return
+    }
+    std.sys.Fs.rename(args[1], args[2])?
+    record_undo(mut ws, "move", args[1], args[2])
+    save_undo(ws)?
+    std.sys.Stdio.write_out("moved ${args[1]} -> ${args[2]}\n")?
+}
+
+fn cmd_rename(args: [str], mut ws: Workspace) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() < 3) {
+        std.sys.Stdio.eprintln("usage: bloodfiles rename <path> <new_name>")
+        return
+    }
+    if (!is_safe_entry_name(args[2])) {
+        std.sys.Stdio.eprintln("error: invalid target name '${args[2]}' (must not contain path separators or '..')")
+        return
+    }
+    let src = args[1]
+    let parent = std.path.parent(src) catch { NotFound { .. } => "." }
+    let dst = std.path.join(parent, args[2])
+    std.sys.Fs.rename(src, dst)?
+    record_undo(mut ws, "rename", src, dst)
+    save_undo(ws)?
+    std.sys.Stdio.write_out("renamed ${src} -> ${dst}\n")?
+}
+
+fn cmd_bulk_rename(args: [str], mut ws: Workspace) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, regex.Refused } {
+    if (args.len() < 2) {
+        std.sys.Stdio.eprintln("usage: bloodfiles bulk-rename <dir> [--find S | --regex R] [--replace T] [--prefix P] [--suffix S] [--seq] [--apply]")
+        return
+    }
+    let dir = args[1]
+    let find = ""
+    let rx = ""
+    let repl = ""
+    let prefix = ""
+    let suffix = ""
+    let use_seq = false
+    let apply = false
+    let i: u64 = 2
+    while (i < args.len()) {
+        if (args[i] == "--find" && i + 1 < args.len()) { find = args[i + 1]; i += 2 }
+        else if (args[i] == "--regex" && i + 1 < args.len()) { rx = args[i + 1]; i += 2 }
+        else if (args[i] == "--replace" && i + 1 < args.len()) { repl = args[i + 1]; i += 2 }
+        else if (args[i] == "--prefix" && i + 1 < args.len()) { prefix = args[i + 1]; i += 2 }
+        else if (args[i] == "--suffix" && i + 1 < args.len()) { suffix = args[i + 1]; i += 2 }
+        else if (args[i] == "--seq") { use_seq = true; i += 1 }
+        else if (args[i] == "--apply") { apply = true; i += 1 }
+        else { i += 1 }
+    }
+    let ops = bulk_rename_plan_ex(dir, find, repl, prefix, suffix, rx, use_seq)?
+    let seen_targets: Set<str> = Set.new()
+    for j in 0..ops.len() {
+        if (ops.get_view(j) is .Some(op)) {
+            if (!is_safe_entry_name(op.to_name)) {
+                std.sys.Stdio.eprintln("error: unsafe bulk-rename target '${op.to_name}' — aborted")
+                return
+            }
+            if (seen_targets.contains(op.to_name)) {
+                std.sys.Stdio.eprintln("error: duplicate target '${op.to_name}' in bulk-rename — aborted")
+                return
+            }
+            seen_targets.insert(op.to_name.clone())
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for j in 0..ops.len() {
+        if (ops.get_view(j) is .Some(op)) {
+            out.push_str("  ${op.from_name} -> ${op.to_name}\n")
+            if (apply) {
+                let s = std.path.join(op.dir, op.from_name)
+                let d = std.path.join(op.dir, op.to_name)
+                std.sys.Fs.rename(s, d)?
+                record_undo(mut ws, "rename", s, d)
+            }
+        }
+    }
+    if (apply && !ops.is_empty()) { save_undo(ws)? }
+    let mode = if (apply) { "applied" } else { "preview (add --apply to rename)" }
+    out.push_str("--- ${ops.len()} renames ${mode} ---\n")
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+fn cmd_compare(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() < 3) {
+        std.sys.Stdio.eprintln("usage: bloodfiles compare <left_dir> <right_dir> [--content] [--recursive]")
+        return
+    }
+    let verify_content = false
+    let recursive = false
+    let i: u64 = 3
+    while (i < args.len()) {
+        if (args[i] == "--content") { verify_content = true }
+        else if (args[i] == "--recursive" || args[i] == "-r") { recursive = true }
+        i += 1
+    }
+    let t0 = std.perf.now_ns()
+    let entries = if (recursive) {
+        compare_dirs_recursive(args[1], args[2], verify_content)?
+    } else {
+        compare_dirs_ex(args[1], args[2], verify_content)?
+    }
+    let t1 = std.perf.now_ns()
+    let out = std.bytes.Bytes.new()
+    let diffs: u64 = 0
+    for j in 0..entries.len() {
+        if (entries.get_view(j) is .Some(e)) {
+            if (e.status != .Same) { diffs += 1 }
+            out.push_str("${compare_label(e.status)}  ${e.name}  (L:${format_bytes(e.left_size)} R:${format_bytes(e.right_size)})\n")
+        }
+    }
+    out.push_str("--- ${entries.len()} items, ${diffs} different (${format_ms(t1 - t0)}) ---\n")
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+fn cmd_du(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() < 2) {
+        std.sys.Stdio.eprintln("usage: bloodfiles du <dir> [--top N] [--chart]")
+        return
+    }
+    let top_n: u64 = 5
+    let chart = false
+    let i: u64 = 2
+    while (i < args.len()) {
+        if (args[i] == "--top" && i + 1 < args.len()) { top_n = std.num.parse_u64(args[i + 1]) ?? 5; i += 2 }
+        else if (args[i] == "--chart") { chart = true; i += 1 }
+        else { i += 1 }
+    }
+    let t0 = std.perf.now_ns()
+    let stats = disk_usage(args[1], top_n)?
+    let t1 = std.perf.now_ns()
+    let out = std.bytes.Bytes.new()
+    out.push_str("${stats.files} files, ${stats.dirs} dirs, ${stats.symlinks} symlinks, ${format_bytes(stats.bytes)} (${stats.bytes} B) in ${format_ms(t1 - t0)}\n")
+    if (!stats.top.is_empty()) {
+        out.push_str("Largest files:\n")
+        if (chart) {
+            out.push_str(format_du_chart(stats, 24))
+        } else {
+            for k in 0..stats.top.len() {
+                if (stats.top.get_view(k) is .Some(e)) {
+                    out.push_str("  ${format_bytes(e.size)}  ${e.path}\n")
+                }
+            }
+        }
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+fn cmd_dups(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() < 2) {
+        std.sys.Stdio.eprintln("usage: bloodfiles dups <dir>")
+        return
+    }
+    let t0 = std.perf.now_ns()
+    let groups = find_duplicates(args[1])?
+    let t1 = std.perf.now_ns()
+    let out = std.bytes.Bytes.new()
+    let wasted: u64 = 0
+    for i in 0..groups.len() {
+        if (groups.get_view(i) is .Some(g)) {
+            wasted += g.size * (g.paths.len() - 1)
+            out.push_str("DUP ${format_bytes(g.size)} (${g.paths.len()} copies):\n")
+            for j in 0..g.paths.len() {
+                if (g.paths.get_view(j) is .Some(p)) {
+                    out.push_str("  ${p}\n")
+                }
+            }
+        }
+    }
+    out.push_str("--- ${groups.len()} duplicate groups, ${format_bytes(wasted)} reclaimable (${format_ms(t1 - t0)}) ---\n")
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+fn cmd_organize(args: [str], mut ws: Workspace) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() < 4) {
+        std.sys.Stdio.eprintln("usage: bloodfiles organize <dir> [--ext E] [--contains S] [--min-size N] --to <subdir> [--apply]")
+        return
+    }
+    let dir = args[1]
+    let ext = ""
+    let contains = ""
+    let min_size: u64 = 0
+    let to_sub = ""
+    let apply = false
+    let i: u64 = 2
+    while (i < args.len()) {
+        if (args[i] == "--ext" && i + 1 < args.len()) { ext = args[i + 1]; i += 2 }
+        else if (args[i] == "--contains" && i + 1 < args.len()) { contains = args[i + 1]; i += 2 }
+        else if (args[i] == "--min-size" && i + 1 < args.len()) { min_size = std.num.parse_u64(args[i + 1]) ?? 0; i += 2 }
+        else if (args[i] == "--to" && i + 1 < args.len()) { to_sub = args[i + 1]; i += 2 }
+        else if (args[i] == "--apply") { apply = true; i += 1 }
+        else { i += 1 }
+    }
+    if (to_sub.is_empty()) {
+        std.sys.Stdio.eprintln("error: --to <subdir> is required")
+        return
+    }
+    let ops = organize_plan_ex(dir, ext, contains, min_size, to_sub)?
+    if (apply && !ops.is_empty()) {
+        std.sys.Fs.make_dir_all(std.path.join(dir, to_sub))?
+    }
+    let out = std.bytes.Bytes.new()
+    for j in 0..ops.len() {
+        if (ops.get_view(j) is .Some(op)) {
+            out.push_str("  ${op.from_path} -> ${op.to_path}\n")
+            if (apply) {
+                std.sys.Fs.rename(op.from_path, op.to_path)?
+                record_undo(mut ws, "move", op.from_path, op.to_path)
+            }
+        }
+    }
+    if (apply && !ops.is_empty()) { save_undo(ws)? }
+    let mode = if (apply) { "applied" } else { "preview (add --apply to move)" }
+    out.push_str("--- ${ops.len()} moves ${mode} ---\n")
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+fn cmd_zip(args: [str]) needs { std.sys.Fs, std.sys.Stdio, NativeCopy } fails { std.sys.IoError, zip.Error, std.os.Errno } {
+    if (args.len() < 3) {
+        std.sys.Stdio.eprintln("usage: bloodfiles zip list <file.zip> | create <file.zip> <src_dir> | extract <file.zip> <dst_dir> | update <file.zip> <entry> <src_file>")
+        return
+    }
+    let sub = args[1]
+    if (sub == "list") {
+        let rows = zip_list_entries(args[2])?
+        let out = std.bytes.Bytes.new()
+        for i in 0..rows.len() {
+            if (rows.get_view(i) is .Some(r)) {
+                out.push_str("${format_bytes(r.size)}  ${r.path}\n")
+            }
+        }
+        out.push_str("--- ${rows.len()} zip entries ---\n")
+        std.sys.Stdio.write_out(out.view_of())?
+    } else if (sub == "create" && args.len() >= 4) {
+        let t0 = std.perf.now_ns()
+        let n = zip_create_from_dir(args[2], args[3])?
+        let t1 = std.perf.now_ns()
+        std.sys.Stdio.write_out("created ${args[2]} with ${n} files in ${format_ms(t1 - t0)}\n")?
+    } else if (sub == "extract" && args.len() >= 4) {
+        let t0 = std.perf.now_ns()
+        let n = zip_extract_to(args[2], args[3])?
+        let t1 = std.perf.now_ns()
+        std.sys.Stdio.write_out("extracted ${n} files to ${args[3]} in ${format_ms(t1 - t0)}\n")?
+    } else if (sub == "update" && args.len() >= 5) {
+        let t0 = std.perf.now_ns()
+        let raw = zip_update_bytes(args[2], args[3], args[4])?
+        atomic_write_safe(args[2], raw.view_of())?
+        let t1 = std.perf.now_ns()
+        std.sys.Stdio.write_out("updated ${args[3]} in ${args[2]} atomically (${raw.len()} B) in ${format_ms(t1 - t0)}\n")?
+    }
+}
+
+fn cmd_tar(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, tar.Error } {
+    if (args.len() < 3) {
+        std.sys.Stdio.eprintln("usage: bloodfiles tar list <file.tar> | tar create <file.tar> <src_dir> | tar extract <file.tar> <dst_dir>")
+        return
+    }
+    let sub = args[1]
+    if (sub == "list") {
+        let rows = tar_list_entries(args[2])?
+        let out = std.bytes.Bytes.new()
+        for i in 0..rows.len() {
+            if (rows.get_view(i) is .Some(r)) {
+                out.push_str("${format_bytes(r.size)}  ${r.path}\n")
+            }
+        }
+        out.push_str("--- ${rows.len()} tar entries ---\n")
+        std.sys.Stdio.write_out(out.view_of())?
+    } else if (sub == "create" && args.len() >= 4) {
+        let t0 = std.perf.now_ns()
+        let n = tar_create_from_dir(args[2], args[3])?
+        let t1 = std.perf.now_ns()
+        std.sys.Stdio.write_out("created ${args[2]} with ${n} files in ${format_ms(t1 - t0)}\n")?
+    } else if (sub == "extract" && args.len() >= 4) {
+        let t0 = std.perf.now_ns()
+        let n = tar_extract_to(args[2], args[3])?
+        let t1 = std.perf.now_ns()
+        std.sys.Stdio.write_out("extracted ${n} files to ${args[3]} in ${format_ms(t1 - t0)}\n")?
+    }
+}
+
+fn cmd_checksum(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() < 2) {
+        std.sys.Stdio.eprintln("usage: bloodfiles checksum <file>")
+        return
+    }
+    let st = std.sys.Fs.lstat(args[1])?
+    let h = hash_file_full(args[1])?
+    std.sys.Stdio.write_out("fnv1a64:${format_hex_u64(h)}  ${st.len} B  ${args[1]}\n")?
+}
+
+fn cmd_stats(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() < 2) {
+        std.sys.Stdio.eprintln("usage: bloodfiles stats <dir>")
+        return
+    }
+    let t0 = std.perf.now_ns()
+    let rows = ext_stats(args[1])?
+    let t1 = std.perf.now_ns()
+    let out = std.bytes.Bytes.new()
+    let lim = if (rows.len() > 20) { 20 } else { rows.len() }
+    for i in 0..lim {
+        if (rows.get_view(i) is .Some(r)) {
+            out.push_str("  ${pad_right(r.ext, 12)}  ${r.count} files  ${format_bytes(r.bytes)}\n")
+        }
+    }
+    out.push_str("--- ${rows.len()} extensions (${format_ms(t1 - t0)}) ---\n")
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+fn cmd_find_empty(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() < 2) {
+        std.sys.Stdio.eprintln("usage: bloodfiles find-empty <dir>")
+        return
+    }
+    let items = find_empty(args[1])?
+    let out = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        out.push_str("${items[i]}\n")
+    }
+    out.push_str("--- ${items.len()} empty entries ---\n")
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+fn cmd_dedup_rm(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() < 4 || args[2] != "--keep") {
+        std.sys.Stdio.eprintln("usage: bloodfiles dedup-rm <dup_path> --keep <keep_path>")
+        return
+    }
+    let ok = delete_duplicate_safe(args[1], args[3])?
+    if (ok) {
+        std.sys.Stdio.write_out("removed verified duplicate ${args[1]} (kept ${args[3]})\n")?
+    } else {
+        std.sys.Stdio.eprintln("refused: ${args[1]} and ${args[3]} are not distinct byte-identical regular files")
+    }
+}
+
+fn cmd_targz(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, tar.Error, std.compress.gzip.Error } {
+    if (args.len() < 3) {
+        std.sys.Stdio.eprintln("usage: bloodfiles targz list <file.tar.gz> | create <file.tar.gz> <src_dir> | extract <file.tar.gz> <dst_dir>")
+        return
+    }
+    let sub = args[1]
+    if (sub == "list") {
+        let rows = targz_list_entries(args[2])?
+        let out = std.bytes.Bytes.new()
+        for i in 0..rows.len() {
+            if (rows.get_view(i) is .Some(r)) {
+                out.push_str("${format_bytes(r.size)}  ${r.path}\n")
+            }
+        }
+        out.push_str("--- ${rows.len()} tar.gz entries ---\n")
+        std.sys.Stdio.write_out(out.view_of())?
+    } else if (sub == "create" && args.len() >= 4) {
+        let t0 = std.perf.now_ns()
+        let n = targz_create_from_dir(args[2], args[3])?
+        let t1 = std.perf.now_ns()
+        std.sys.Stdio.write_out("created ${args[2]} with ${n} files in ${format_ms(t1 - t0)}\n")?
+    } else if (sub == "extract" && args.len() >= 4) {
+        let t0 = std.perf.now_ns()
+        let n = targz_extract_to_bounded(args[2], args[3], DEFAULT_MAX_EXTRACT_BYTES)?
+        let t1 = std.perf.now_ns()
+        std.sys.Stdio.write_out("extracted ${n} files to ${args[3]} in ${format_ms(t1 - t0)}\n")?
+    }
+}
+
+fn cmd_trash(args: [str], mut ws: Workspace, trash_root: str) needs { std.sys.Fs, std.sys.Stdio, NativeCopy } fails { std.sys.IoError } {
+    if (args.len() < 2) {
+        std.sys.Stdio.eprintln("usage: bloodfiles trash <path>")
+        return
+    }
+    let orig = std.sys.Fs.resolve(args[1]) catch { std.sys.IoError { .. } => args[1].clone() }
+    let stamp = now_iso8601_str()
+    let dst = trash_put_with_date(orig, trash_root, stamp)?
+    record_undo(mut ws, "trash", orig, dst)
+    save_undo(ws)?
+    std.sys.Stdio.write_out("moved to Trash: ${orig} -> ${dst} (run 'undo' to restore)\n")?
+}
+
+fn cmd_trash_list(trash_root: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let items = trash_list(trash_root)?
+    let out = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        if (items.get_view(i) is .Some(it)) {
+            out.push_str("  ${it.name}  <-  ${it.original_path}\n")
+        }
+    }
+    out.push_str("--- ${items.len()} items in Trash ---\n")
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+fn cmd_trash_restore(args: [str], trash_root: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() < 2) {
+        std.sys.Stdio.eprintln("usage: bloodfiles trash-restore <name>")
+        return
+    }
+    let orig = trash_restore(args[1], trash_root)?
+    std.sys.Stdio.write_out("restored ${args[1]} -> ${orig}\n")?
+}
+
+fn cmd_trash_empty(trash_root: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let n = trash_empty(trash_root)?
+    std.sys.Stdio.write_out("emptied Trash (${n} items removed)\n")?
+}
+
+fn cmd_palette(args: [str], bookmarks: Map<str, str>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let query = if (args.len() >= 2) { args[1] } else { "" }
+    let hits = palette_search(query, bookmarks, 20)
+    let out = std.bytes.Bytes.new()
+    for i in 0..hits.len() {
+        out.push_str("  ${hits[i]}\n")
+    }
+    out.push_str("--- ${hits.len()} palette items ---\n")
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+fn cmd_version() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("bloodfiles v1.2 (Blood 0.0.26; native opt-3; full shell parity + streaming compare + bounded archive I/O + escaped Trash)\n")?
+}
+
+fn cmd_tag(args: [str], mut ws: Workspace) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() < 3) {
+        std.sys.Stdio.eprintln("usage: bloodfiles tag <path> <color|clear>")
+        return
+    }
+    let path = std.sys.Fs.resolve(args[1]) catch { std.sys.IoError { .. } => args[1].clone() }
+    let color = args[2]
+    if (color == "clear" || color == "none") {
+        let _ = ws.tags.remove(path)
+        save_tags(ws)?
+        std.sys.Stdio.write_out("cleared tag on ${path}\n")?
+    } else {
+        ws.tags.insert(path.clone(), color.clone())
+        save_tags(ws)?
+        std.sys.Stdio.write_out("tagged ${path} as ${color}\n")?
+    }
+}
+
+fn cmd_tags(ws: Workspace) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let keys = ws.tags.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if (ws.tags.get_view(k) is .Some(v)) {
+            out.push_str("${tag_color_ansi(v)}  ${k}\n")
+        }
+    }
+    out.push_str("--- ${keys.len()} tagged paths ---\n")
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+fn cmd_bookmark(args: [str], mut ws: Workspace) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if (args.len() < 2) {
+        std.sys.Stdio.eprintln("usage: bloodfiles bookmark add <name> <path> | list | rm <name>")
+        return
+    }
+    let sub = args[1]
+    if (sub == "list") {
+        let out = std.bytes.Bytes.new()
+        let keys = ws.bookmarks.keys_view()
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if (ws.bookmarks.get_view(k) is .Some(v)) {
+                out.push_str("  ${k} -> ${v}\n")
+            }
+        }
+        out.push_str("--- ${keys.len()} bookmarks ---\n")
+        std.sys.Stdio.write_out(out.view_of())?
+    } else if (sub == "add" && args.len() >= 4) {
+        ws.bookmarks.insert(args[2].clone(), args[3].clone())
+        save_bookmarks(ws)?
+        std.sys.Stdio.write_out("bookmarked ${args[2]} -> ${args[3]}\n")?
+    } else if (sub == "rm" && args.len() >= 3) {
+        let _ = ws.bookmarks.remove(args[2])
+        save_bookmarks(ws)?
+        std.sys.Stdio.write_out("removed bookmark ${args[2]}\n")?
+    }
+}
+
+fn cmd_rm(args: [str]) needs { std.sys.Stdio, NativeCopy } fails { std.sys.IoError, std.os.Errno } {
+    if (args.len() < 2) {
+        std.sys.Stdio.eprintln("usage: bloodfiles rm <path> [--threads N]")
+        return
+    }
+    let threads: u64 = 4
+    if (args.len() >= 4 && args[2] == "--threads") { threads = std.num.parse_u64(args[3]) ?? 4 }
+    let t0 = std.perf.now_ns()
+    remove_tree_native(args[1], threads)?
+    let t1 = std.perf.now_ns()
+    std.sys.Stdio.write_out("removed ${args[1]} in ${format_ms(t1 - t0)}\n")?
+}
+
+fn cmd_bench(args: [str]) needs { std.sys.Fs, std.sys.Stdio, NativeCopy } fails { std.sys.IoError, std.os.Errno } {
+    if (args.len() < 2) {
+        std.sys.Stdio.eprintln("usage: bloodfiles bench <dir> [--copy-to <dst>] [--query <q>] [--threads N] [--all]")
+        return
+    }
+    let dir = args[1]
+    let copy_to = ""
+    let query = "file_00"
+    let threads: u64 = 4
+    let run_all = false
+    let i: u64 = 2
+    while (i < args.len()) {
+        if (args[i] == "--copy-to" && i + 1 < args.len()) { copy_to = args[i + 1]; i += 2 }
+        else if (args[i] == "--query" && i + 1 < args.len()) { query = args[i + 1]; i += 2 }
+        else if (args[i] == "--threads" && i + 1 < args.len()) { threads = std.num.parse_u64(args[i + 1]) ?? 4; i += 2 }
+        else if (args[i] == "--all") { run_all = true; i += 1 }
+        else { i += 1 }
+    }
+
+    let t0 = std.perf.now_ns()
+    let rows_raw = list_dir(dir, false)?
+    let t1 = std.perf.now_ns()
+    let count_raw = rows_raw.len()
+
+    let t2 = std.perf.now_ns()
+    let rows_stat = list_dir(dir, true)?
+    let t3 = std.perf.now_ns()
+
+    let t4 = std.perf.now_ns()
+    sort_rows(mut rows_stat, .Size, true)
+    let t5 = std.perf.now_ns()
+
+    let t6 = std.perf.now_ns()
+    sort_rows(mut rows_stat, .Name, false)
+    let t7 = std.perf.now_ns()
+
+    let t8 = std.perf.now_ns()
+    let sres = search_tree_native(dir, query, 0)?
+    let t9 = std.perf.now_ns()
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("bloodfiles bench on ${dir} (${count_raw} top-level entries)\n")
+    out.push_str("  list_no_stat:  ${format_ms(t1 - t0)}\n")
+    out.push_str("  list_stat:     ${format_ms(t3 - t2)}\n")
+    out.push_str("  sort_by_size:  ${format_ms(t5 - t4)}\n")
+    out.push_str("  sort_by_name:  ${format_ms(t7 - t6)}\n")
+    out.push_str("  search(${query}): ${format_ms(t9 - t8)} (${sres.hits} hits)\n")
+
+    if (run_all) {
+        let tdu0 = std.perf.now_ns()
+        let du = disk_usage(dir, 5)?
+        let tdu1 = std.perf.now_ns()
+        out.push_str("  du:            ${format_ms(tdu1 - tdu0)} (${du.files} files, ${du.bytes} B)\n")
+
+        let tdp0 = std.perf.now_ns()
+        let groups = find_duplicates(dir)?
+        let tdp1 = std.perf.now_ns()
+        out.push_str("  dups:          ${format_ms(tdp1 - tdp0)} (${groups.len()} groups)\n")
+    }
+
+    if (!copy_to.is_empty()) {
+        let tc0 = std.perf.now_ns()
+        let cs = copy_tree_native(dir, copy_to, threads)?
+        let tc1 = std.perf.now_ns()
+        out.push_str("  copy_tree_mt(${threads}t): ${format_ms(tc1 - tc0)} (${cs.files} files, ${cs.bytes} B)\n")
+
+        let tr0 = std.perf.now_ns()
+        remove_tree_native(copy_to, threads)?
+        let tr1 = std.perf.now_ns()
+        out.push_str("  remove_tree_mt(${threads}t): ${format_ms(tr1 - tr0)}\n")
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+fn active_dir(ws: Workspace) -> str {
+    let tab = ws.tabs[ws.active_tab]
+    if (tab.active_pane == 0) { tab.left_dir.clone() } else { tab.right_dir.clone() }
+}
+
+fn other_dir(ws: Workspace) -> str {
+    let tab = ws.tabs[ws.active_tab]
+    if (tab.active_pane == 0) { tab.right_dir.clone() } else { tab.left_dir.clone() }
+}
+
+fn set_active_dir(mut ws: Workspace, dir: str) {
+    let idx = ws.active_tab
+    let tab = ws.tabs[idx]
+    let next_left = if (tab.active_pane == 0) { dir.clone() } else { tab.left_dir.clone() }
+    let next_right = if (tab.active_pane == 1) { dir.clone() } else { tab.right_dir.clone() }
+    ws.tabs[idx] = TabState {
+        label: basename(dir),
+        left_dir: next_left,
+        right_dir: next_right,
+        active_pane: tab.active_pane,
+        sort_by: tab.sort_by,
+        sort_reverse: tab.sort_reverse,
+    }
+}
+
+fn read_lines_chunk() -> Option<Vec<str>> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let n = std.sys.Stdio.read_in(mut buf)?
+    if (n == 0) { return .None }
+    let s = try { buf.to_str()? } catch { std.Malformed { .. } => return .Some([]) }
+    .Some(s.lines())
+}
+
+fn run_shell(initial_dir: str, mut ws: Workspace) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, zip.Error, tar.Error } {
+    set_active_dir(mut ws, initial_dir)
+    std.sys.Stdio.write_out("bloodfiles v1.2 interactive workspace (type 'help' for commands, 'quit' to exit)\n")?
+    let pending: Vec<str> = []
+    let pending_idx: u64 = 0
+    while (true) {
+        let tab = ws.tabs[ws.active_tab]
+        let side = if (tab.active_pane == 0) { "L" } else { "R" }
+        let cur = active_dir(ws)
+        std.sys.Stdio.write_out("[tab ${ws.active_tab}:${side}] ${cur}> ")?
+        if (pending_idx >= pending.len()) {
+            let chunk_opt = read_lines_chunk()?
+            let .Some(lines) = chunk_opt else { break }
+            pending = lines
+            pending_idx = 0
+            if (pending.is_empty()) { continue }
+        }
+        let raw = pending[pending_idx].trim()
+        pending_idx += 1
+        if (raw.is_empty()) { continue }
+        let parts = raw.split(" ")
+        let tok = parts[0]
+
+        if (tok == "quit" || tok == "exit" || tok == "q") { break }
+        else if (tok == "help" || tok == "?") { print_shell_help()? }
+        else if (tok == "panes") {
+            let lim = if (parts.len() >= 2) { std.num.parse_u64(parts[1]) ?? 20 } else { 20 }
+            render_dual_panes(tab.left_dir, tab.right_dir, tab.active_pane, lim)?
+        }
+        else if (tok == "pane") {
+            let idx = ws.active_tab
+            let t = ws.tabs[idx]
+            let np: u8 = if (parts.len() >= 2 && parts[1] == "left") { 0 }
+                else if (parts.len() >= 2 && parts[1] == "right") { 1 }
+                else { if (t.active_pane == 0) { 1 } else { 0 } }
+            ws.tabs[idx] = TabState {
+                label: t.label.clone(),
+                left_dir: t.left_dir.clone(),
+                right_dir: t.right_dir.clone(),
+                active_pane: np,
+                sort_by: t.sort_by,
+                sort_reverse: t.sort_reverse,
+            }
+        }
+        else if (tok == "tab") {
+            if (parts.len() >= 3 && parts[1] == "new") {
+                let d = parts[2]
+                ws.tabs.push(TabState {
+                    label: basename(d),
+                    left_dir: d.clone(),
+                    right_dir: d.clone(),
+                    active_pane: 0,
+                    sort_by: .Name,
+                    sort_reverse: false,
+                })
+                ws.active_tab = ws.tabs.len() - 1
+            } else if (parts.len() >= 2 && parts[1] == "list") {
+                for ti in 0..ws.tabs.len() {
+                    let t = ws.tabs[ti]
+                    let mark = if (ti == ws.active_tab) { "*" } else { " " }
+                    std.sys.Stdio.write_out("${mark} [${ti}] L:${t.left_dir} | R:${t.right_dir}\n")?
+                }
+            } else if (parts.len() >= 2) {
+                let target = std.num.parse_u64(parts[1]) ?? ws.active_tab
+                if (target < ws.tabs.len()) { ws.active_tab = target }
+            }
+        }
+        else if (tok == "cd" && parts.len() >= 2) {
+            let next = if (parts[1] == ".." && is_archive_path(cur)) {
+                std.path.parent(cur) catch { NotFound { .. } => "." }
+            } else if (parts[1].starts_with("/")) {
+                parts[1].clone()
+            } else {
+                std.path.join(cur, parts[1])
+            }
+            let resolved = std.sys.Fs.resolve(next) catch { std.sys.IoError { .. } => next }
+            set_active_dir(mut ws, resolved)
+        }
+        else if (tok == "ls" || tok == "ll") {
+            let target = if (parts.len() >= 2) { parts[1].clone() } else { cur }
+            if (is_archive_path(target)) {
+                let arows = if (file_ext(target) == "zip") { zip_list_entries(target)? } else { tar_list_entries(target)? }
+                for i in 0..arows.len() {
+                    if (arows.get_view(i) is .Some(r)) {
+                        let k = if (r.is_dir) { "DIR " } else { "FILE" }
+                        std.sys.Stdio.write_out("${k}  ${format_bytes(r.size)}  ${r.path}\n")?
+                    }
+                }
+                std.sys.Stdio.write_out("--- ${arows.len()} archive entries ---\n")?
+            } else {
+                let rows = list_dir(target, true)?
+                sort_rows(mut rows, tab.sort_by, tab.sort_reverse)
+                print_rows(rows.view_of(), true, 0, ws.tags)?
+                std.sys.Stdio.write_out("--- ${rows.len()} entries ---\n")?
+            }
+        }
+        else if (tok == "search" && parts.len() >= 2) {
+            let hits = search_tree(cur, parts[1], 50)?
+            for i in 0..hits.len() { std.sys.Stdio.write_out("${hits[i]}\n")? }
+            std.sys.Stdio.write_out("--- ${hits.len()} matches ---\n")?
+        }
+        else if (tok == "fuzzy" && parts.len() >= 2) {
+            let hits = fuzzy_search(cur, parts[1], 25)?
+            for i in 0..hits.len() { std.sys.Stdio.write_out("${hits[i]}\n")? }
+            std.sys.Stdio.write_out("--- ${hits.len()} fuzzy matches ---\n")?
+        }
+        else if (tok == "index" && parts.len() >= 2) {
+            std.sys.Fs.make_dir_all(ws.state_dir)?
+            let idx_path = default_index_path(ws.state_dir)
+            if (parts[1] == "build") {
+                let c = build_name_index(cur, idx_path)?
+                std.sys.Stdio.write_out("indexed ${c} paths\n")?
+            } else {
+                let hits = search_name_index(idx_path, parts[1], 25, true)?
+                for i in 0..hits.len() { std.sys.Stdio.write_out("${hits[i]}\n")? }
+                std.sys.Stdio.write_out("--- ${hits.len()} indexed matches ---\n")?
+            }
+        }
+        else if (tok == "preview" && parts.len() >= 2) {
+            let p = if (parts[1].starts_with("/")) { parts[1].clone() } else { std.path.join(cur, parts[1]) }
+            let lines = if (parts.len() >= 3) { std.num.parse_u64(parts[2]) ?? 40 } else { 40 }
+            std.sys.Stdio.write_out(preview_path(p, lines)?)?
+        }
+        else if (tok == "compare") {
+            let verify_c = false
+            let rec = false
+            for ci in 1..parts.len() {
+                if (parts[ci] == "--content") { verify_c = true }
+                else if (parts[ci] == "--recursive" || parts[ci] == "-r") { rec = true }
+            }
+            let entries = if (rec) {
+                compare_dirs_recursive(tab.left_dir, tab.right_dir, verify_c)?
+            } else {
+                compare_dirs_ex(tab.left_dir, tab.right_dir, verify_c)?
+            }
+            for i in 0..entries.len() {
+                if (entries.get_view(i) is .Some(e)) {
+                    std.sys.Stdio.write_out("${compare_label(e.status)}  ${e.name}\n")?
+                }
+            }
+        }
+        else if (tok == "cp-other" && parts.len() >= 2) {
+            if (!is_safe_entry_name(parts[1])) {
+                std.sys.Stdio.eprintln("error: invalid entry name '${parts[1]}'")
+                continue
+            }
+            let src = std.path.join(cur, parts[1])
+            let dst = std.path.join(other_dir(ws), parts[1])
+            let cs = copy_tree(src, dst)?
+            record_undo(mut ws, "copy", src, dst)
+            save_undo(ws)?
+            std.sys.Stdio.write_out("copied ${cs.files} files to other pane (${dst})\n")?
+        }
+        else if (tok == "mv-other" && parts.len() >= 2) {
+            if (!is_safe_entry_name(parts[1])) {
+                std.sys.Stdio.eprintln("error: invalid entry name '${parts[1]}'")
+                continue
+            }
+            let src = std.path.join(cur, parts[1])
+            let dst = std.path.join(other_dir(ws), parts[1])
+            std.sys.Fs.rename(src, dst)?
+            record_undo(mut ws, "move", src, dst)
+            save_undo(ws)?
+            std.sys.Stdio.write_out("moved to other pane (${dst})\n")?
+        }
+        else if (tok == "rename" && parts.len() >= 3) {
+            if (!is_safe_entry_name(parts[1]) || !is_safe_entry_name(parts[2])) {
+                std.sys.Stdio.eprintln("error: invalid entry name (must not contain path separators or '..')")
+                continue
+            }
+            let src = std.path.join(cur, parts[1])
+            let dst = std.path.join(cur, parts[2])
+            std.sys.Fs.rename(src, dst)?
+            record_undo(mut ws, "rename", src, dst)
+            save_undo(ws)?
+            std.sys.Stdio.write_out("renamed ${parts[1]} -> ${parts[2]}\n")?
+        }
+        else if (tok == "undo") {
+            let msg = do_undo(mut ws)?
+            save_undo(ws)?
+            std.sys.Stdio.write_out("${msg}\n")?
+        }
+        else if (tok == "redo") {
+            let msg = do_redo(mut ws)?
+            save_undo(ws)?
+            std.sys.Stdio.write_out("${msg}\n")?
+        }
+        else if (tok == "session" && parts.len() >= 2) {
+            if (parts[1] == "save") {
+                save_session(ws)?
+                std.sys.Stdio.write_out("session saved\n")?
+            } else if (parts[1] == "load") {
+                let ok = load_session(mut ws)
+                std.sys.Stdio.write_out(if (ok) { "session loaded\n" } else { "no saved session\n" })?
+            }
+        }
+        else if (tok == "du") {
+            let top_n: u64 = 5
+            let chart = false
+            for di in 1..parts.len() {
+                if (parts[di] == "--chart") { chart = true }
+                else {
+                    let parsed = std.num.parse_u64(parts[di]) ?? 0
+                    if (parsed > 0) { top_n = parsed }
+                }
+            }
+            let stats = disk_usage(cur, top_n)?
+            std.sys.Stdio.write_out("${stats.files} files, ${stats.dirs} dirs, ${format_bytes(stats.bytes)}\n")?
+            if (chart) {
+                std.sys.Stdio.write_out(format_du_chart(stats, 32))?
+            }
+        }
+        else if (tok == "dups") {
+            let groups = find_duplicates(cur)?
+            std.sys.Stdio.write_out("${groups.len()} duplicate groups found\n")?
+        }
+        else if (tok == "trash" && parts.len() >= 2) {
+            if (!is_safe_entry_name(parts[1])) {
+                std.sys.Stdio.eprintln("error: invalid entry name '${parts[1]}'")
+                continue
+            }
+            let src = std.path.join(cur, parts[1])
+            let dst = trash_put(src, default_trash_root())?
+            record_undo(mut ws, "trash", src, dst)
+            save_undo(ws)?
+            std.sys.Stdio.write_out("moved to Trash: ${dst}\n")?
+        }
+        else if (tok == "trash-list") {
+            cmd_trash_list(default_trash_root())?
+        }
+        else if (tok == "trash-restore" && parts.len() >= 2) {
+            let restored = trash_restore(parts[1], default_trash_root())?
+            std.sys.Stdio.write_out("restored ${parts[1]} -> ${restored}\n")?
+        }
+        else if (tok == "trash-empty") {
+            let n = trash_empty(default_trash_root())?
+            std.sys.Stdio.write_out("emptied Trash (${n} items)\n")?
+        }
+        else if (tok == "palette") {
+            let q = if (parts.len() >= 2) { parts[1].clone() } else { "" }
+            let hits = palette_search(q, ws.bookmarks, 10)
+            for pi in 0..hits.len() {
+                std.sys.Stdio.write_out("  ${hits[pi]}\n")?
+            }
+        }
+        else if (tok == "tags") { cmd_tags(ws)? }
+        else if (tok == "tag" && parts.len() >= 3) {
+            cmd_tag(["tag", std.path.join(cur, parts[1]), parts[2].clone()], mut ws)?
+        }
+        else if (tok == "bookmark") { cmd_bookmark(parts.view_of(), mut ws)? }
+        else if (tok == "rm" && parts.len() >= 2) {
+            if (!is_safe_entry_name(parts[1])) {
+                std.sys.Stdio.eprintln("error: invalid entry name '${parts[1]}'")
+                continue
+            }
+            let target = std.path.join(cur, parts[1])
+            std.sys.Fs.remove_tree(target)?
+            std.sys.Stdio.write_out("removed ${target}\n")?
+        }
+        else {
+            std.sys.Stdio.write_out("unknown command: ${tok} (type 'help')\n")?
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    let result = try {
+        provide { std.sys.Host } {
+            let args = std.os.args()
+            let state_dir = default_state_dir()
+            let ws = Workspace.new(".", state_dir)
+            load_state(mut ws)
+
+            if (args.len() == 0) {
+                run_shell(".", mut ws)?
+                0
+            } else {
+                let cmd = args[0]
+                if (cmd == "shell") {
+                    let start = if (args.len() >= 2) { args[1] } else { "." }
+                    run_shell(start, mut ws)?
+                }
+                else if (cmd == "ls") { cmd_ls(args.view_of(), ws.tags)? }
+                else if (cmd == "panes") { cmd_panes(args.view_of())? }
+                else if (cmd == "search") { provide { NativeCopy } { cmd_search(args.view_of())? } }
+                else if (cmd == "fuzzy") { cmd_fuzzy(args.view_of())? }
+                else if (cmd == "index") { cmd_index(args.view_of(), state_dir)? }
+                else if (cmd == "preview") { cmd_preview(args.view_of())? }
+                else if (cmd == "copy") { provide { NativeCopy } { cmd_copy(args.view_of())? } }
+                else if (cmd == "move") { cmd_move(args.view_of(), mut ws)? }
+                else if (cmd == "rename") { cmd_rename(args.view_of(), mut ws)? }
+                else if (cmd == "bulk-rename") { cmd_bulk_rename(args.view_of(), mut ws)? }
+                else if (cmd == "compare") { cmd_compare(args.view_of())? }
+                else if (cmd == "du") { cmd_du(args.view_of())? }
+                else if (cmd == "dups") { cmd_dups(args.view_of())? }
+                else if (cmd == "organize") { cmd_organize(args.view_of(), mut ws)? }
+                else if (cmd == "zip") { provide { NativeCopy } { cmd_zip(args.view_of())? } }
+                else if (cmd == "tar") { cmd_tar(args.view_of())? }
+                else if (cmd == "targz") { cmd_targz(args.view_of())? }
+                else if (cmd == "trash") { provide { NativeCopy } { cmd_trash(args.view_of(), mut ws, default_trash_root())? } }
+                else if (cmd == "trash-list") { cmd_trash_list(default_trash_root())? }
+                else if (cmd == "trash-restore") { cmd_trash_restore(args.view_of(), default_trash_root())? }
+                else if (cmd == "trash-empty") { cmd_trash_empty(default_trash_root())? }
+                else if (cmd == "palette") { cmd_palette(args.view_of(), ws.bookmarks)? }
+                else if (cmd == "tag") { cmd_tag(args.view_of(), mut ws)? }
+                else if (cmd == "tags") { cmd_tags(ws)? }
+                else if (cmd == "bookmark") { cmd_bookmark(args.view_of(), mut ws)? }
+                else if (cmd == "undo") {
+                    let msg = do_undo(mut ws)?
+                    save_undo(ws)?
+                    std.sys.Stdio.write_out("${msg}\n")?
+                }
+                else if (cmd == "redo") {
+                    let msg = do_redo(mut ws)?
+                    save_undo(ws)?
+                    std.sys.Stdio.write_out("${msg}\n")?
+                }
+                else if (cmd == "session" && args.len() >= 2) {
+                    if (args[1] == "save") { save_session(ws)?; std.sys.Stdio.write_out("session saved\n")? }
+                    else if (args[1] == "load") {
+                        let ok = load_session(mut ws)
+                        std.sys.Stdio.write_out(if (ok) { "session loaded\n" } else { "no saved session\n" })?
+                    }
+                }
+                else if (cmd == "rm") { provide { NativeCopy } { cmd_rm(args.view_of())? } }
+                else if (cmd == "checksum") { cmd_checksum(args.view_of())? }
+                else if (cmd == "stats") { cmd_stats(args.view_of())? }
+                else if (cmd == "find-empty") { cmd_find_empty(args.view_of())? }
+                else if (cmd == "dedup-rm") { cmd_dedup_rm(args.view_of())? }
+                else if (cmd == "version" || cmd == "--version" || cmd == "-V") { cmd_version()? }
+                else if (cmd == "bench") { provide { NativeCopy } { cmd_bench(args.view_of())? } }
+                else if (cmd == "--help" || cmd == "-h" || cmd == "help") { print_usage()? }
+                else {
+                    std.sys.Stdio.eprintln("unknown command: ${cmd}")
+                    print_usage()?
+                    return 2
+                }
+                0
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            provide { std.sys.Host } {
+                std.sys.Stdio.eprintln("error: ${path} (${std.text.show(kind)})")
+            }
+            1
+        },
+        std.os.Errno { code } => {
+            provide { std.sys.Host } {
+                std.sys.Stdio.eprintln("native copy errno: ${code}")
+            }
+            1
+        },
+        regex.Refused { why, .. } => {
+            provide { std.sys.Host } {
+                std.sys.Stdio.eprintln("regex error: ${why}")
+            }
+            1
+        },
+        std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt | std.compress.gzip.Error.Truncated | std.compress.gzip.Error.ChecksumMismatch | std.compress.gzip.Error.OutputTooLarge => {
+            provide { std.sys.Host } {
+                std.sys.Stdio.eprintln("error: gzip stream failed")
+            }
+            1
+        },
+        zip.Error.Truncated | zip.Error.Malformed | zip.Error.InvalidName { .. } | zip.Error.DuplicateEntry | zip.Error.Overlap | zip.Error.Unsupported { .. } | zip.Error.TooManyEntries { .. } | zip.Error.ArchiveTooLarge { .. } | zip.Error.EntryTooLarge { .. } | zip.Error.AggregateTooLarge { .. } | zip.Error.InflatedTooLarge { .. } | zip.Error.SizeMismatch | zip.Error.CrcMismatch | zip.Error.Missing => {
+            provide { std.sys.Host } {
+                std.sys.Stdio.eprintln("error: zip archive failed")
+            }
+            1
+        },
+        tar.Error.Truncated { .. } | tar.Error.Checksum { .. } | tar.Error.BadNumber { .. } | tar.Error.NumberOverflow { .. } | tar.Error.BadMagic { .. } | tar.Error.UnsupportedType { .. } | tar.Error.EntryOverrun { .. } | tar.Error.EntryUnderrun { .. } | tar.Error.TooLarge { .. } | tar.Error.PaxMalformed { .. } | tar.Error.PathRejected { .. } | tar.Error.LinkRejected { .. } | tar.Error.WrongState { .. } => {
+            provide { std.sys.Host } {
+                std.sys.Stdio.eprintln("error: tar archive failed")
+            }
+            1
+        },
+    }
+    result
+}
+
+test "format_bytes, file_ext, file_stem, format_seq" {
+    assert format_bytes(512) == "512 B"
+    assert format_bytes(2048) == "2 KiB"
+    assert file_ext("report.pdf") == "pdf"
+    assert file_stem("report.pdf") == "report"
+    assert format_seq(7, 3) == "007"
+    assert is_archive_path("backup.zip")
+    assert is_archive_path("src.tar")
+    assert !is_archive_path("notes.txt")
+}
+
+test "security validators reject Zip Slip, bad names, ANSI escapes, and TSV injection" {
+    assert is_safe_rel_path("dir/file.txt")
+    assert !is_safe_rel_path("")
+    assert !is_safe_rel_path("/etc/passwd")
+    assert !is_safe_rel_path("\\windows\\system32")
+    assert !is_safe_rel_path("a/../b.txt")
+    assert !is_safe_rel_path("a\\..\\b.txt")
+    assert !is_safe_rel_path("C:evil.txt")
+
+    assert is_safe_entry_name("report_01.txt")
+    assert !is_safe_entry_name("")
+    assert !is_safe_entry_name(".")
+    assert !is_safe_entry_name("..")
+    assert !is_safe_entry_name("sub/file.txt")
+    assert !is_safe_entry_name("sub\\file.txt")
+
+    assert sanitize_terminal_text("ok\u{001b}[31mred\u{001b}[0m!") == "okred!"
+    assert sanitize_tsv_field("a\tb\nc\rd") == "abcd"
+    let raw_weird = "file\t100%\nline2\r"
+    assert unescape_tsv_field(escape_tsv_field(raw_weird)) == raw_weird
+    assert is_subpath("/a/b/c", "/a/b")
+    assert is_subpath("/a/b", "/a/b")
+    assert !is_subpath("/a/bc", "/a/b")
+    assert !is_subpath("/other", "/a/b")
+    assert format_hex_u64(0) == "0000000000000000"
+    assert format_hex_u64(255) == "00000000000000ff"
+}
+
+test "v0.7 blocks self-copy and organize path escape on MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("box/sub")?
+        std.sys.write_text("box/a.txt", "data")?
+
+        let self_blocked = false
+        let _ = try { copy_tree_ex("box", "box/sub", .Replace, false)? } catch {
+            std.sys.IoError { .. } => {
+                self_blocked = true
+                CopyStats { files: 0, dirs: 0, skipped: 0, bytes: 0, verified: 0 }
+            }
+        }
+        assert self_blocked
+
+        let org_blocked = false
+        let _ = try { organize_plan_ex("box", "txt", "", 0, "../../outside")? } catch {
+            std.sys.IoError { .. } => {
+                org_blocked = true
+                let empty: Vec<OrganizeOp> = []
+                empty
+            }
+        }
+        assert org_blocked
+    }
+}
+
+test "v0.3 copy policies, verify, content compare, index, regex bulk rename, persistence on MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("src/sub")?
+        std.sys.write_text("src/a.txt", "hello")?
+        std.sys.write_text("src/b_12.txt", "world")?
+        std.sys.write_text("src/dup1.txt", "same-bytes-123")?
+        std.sys.write_text("src/sub/dup2.txt", "same-bytes-123")?
+
+        let cs = copy_tree_ex("src", "dst", .Replace, true)?
+        assert cs.files == 4
+        assert cs.verified == 4
+        assert files_equal_bytes("src/a.txt", "dst/a.txt")?
+
+        let cs_skip = copy_tree_ex("src", "dst", .Skip, false)?
+        assert cs_skip.skipped == 4
+
+        let cs_both = copy_tree_ex("src/a.txt", "dst/a.txt", .KeepBoth, false)?
+        assert cs_both.files == 1
+        assert std.sys.Fs.exists("dst/a (1).txt")?
+
+        // Content compare catches same-size different-content files
+        std.sys.write_text("dst/a.txt", "HELLO")?
+        let cmp = compare_dirs_ex("src", "dst", true)?
+        let saw_diff_ct = false
+        for i in 0..cmp.len() {
+            if (cmp.get_view(i) is .Some(e)) {
+                if (e.name == "a.txt" && e.status == .DiffContent) {
+                    saw_diff_ct = true
+                }
+            }
+        }
+        assert saw_diff_ct
+
+        // Partial-hash duplicate finder
+        let dups = find_duplicates("src")?
+        assert dups.len() == 1
+        assert dups[0].paths.len() == 2
+
+        // Extension stats & find_empty
+        let estats = ext_stats("src")?
+        assert estats.len() == 1
+        assert estats[0].ext == "txt"
+        assert estats[0].count == 4
+        std.sys.Fs.make_dir_all("src/empty_dir")?
+        std.sys.write_text("src/zero.bin", "")?
+        let empties = find_empty("src")?
+        assert empties.len() == 2
+
+        // Persistent name index
+        let idx_count = build_name_index("src", "state/name_index.txt")?
+        assert idx_count >= 4
+        let ihits = search_name_index("state/name_index.txt", "dup", 10, false)?
+        assert ihits.len() == 2
+
+        // Regex + sequential bulk rename
+        let rplan = bulk_rename_plan_ex("src", "", "_{001}", "", "", "_[0-9]+", true)?
+        assert rplan.len() == 1
+        assert rplan[0].to_name == "b_001.txt"
+
+        // Persistent undo & session
+        let ws = Workspace.new("src", "state")
+        record_undo(mut ws, "rename", "src/a.txt", "src/a2.txt")
+        save_undo(ws)?
+        save_session(ws)?
+        let ws2 = Workspace.new(".", "state")
+        load_state(mut ws2)
+        assert ws2.undo_stack.len() == 1
+        assert load_session(mut ws2)
+        assert ws2.tabs[0].left_dir == "src"
+    }
+}
+
+test "zip and tar full round-trip on MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("pack/sub")?
+        std.sys.write_text("pack/one.txt", "alpha")?
+        std.sys.write_text("pack/sub/two.txt", "beta")?
+
+        let zcount = zip_create_from_dir("out.zip", "pack")?
+        assert zcount == 2
+        let zrows = zip_list_entries("out.zip")?
+        assert zrows.len() == 2
+        let xcount = zip_extract_to("out.zip", "unzipped")?
+        assert xcount == 2
+        assert std.sys.Fs.read_text("unzipped/one.txt")? == "alpha"
+
+        // Zip-bomb byte cap blocks oversized extraction
+        let blocked = zip_extract_to_bounded("out.zip", "unzipped_cap", 2)?
+        assert blocked == 0
+
+        let tcount = tar_create_from_dir("out.tar", "pack")?
+        assert tcount == 2
+        let trows = tar_list_entries("out.tar")?
+        assert trows.len() == 2
+        let txcount = tar_extract_to("out.tar", "untarred")?
+        assert txcount == 2
+        assert std.sys.Fs.read_text("untarred/one.txt")? == "alpha"
+    }
+}
+
+test "v0.9 trash, targz, du chart, and command palette on MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("work")?
+        std.sys.write_text("work/note.txt", "keep me")?
+
+        let _dst = trash_put("work/note.txt", "mytrash")?
+        assert !std.sys.Fs.exists("work/note.txt")?
+        let titems = trash_list("mytrash")?
+        assert titems.len() == 1
+        let _ = trash_restore(titems[0].name, "mytrash")?
+        assert std.sys.Fs.exists("work/note.txt")?
+
+        // Trash undo via Workspace
+        let ws = Workspace.new("work", "state")
+        let dst2 = trash_put("work/note.txt", "mytrash")?
+        record_undo(mut ws, "trash", "work/note.txt", dst2)
+        let _ = do_undo(mut ws)?
+        assert std.sys.Fs.exists("work/note.txt")?
+
+        // tar.gz full round-trip
+        let gzc = targz_create_from_dir("arc.tar.gz", "work")?
+        assert gzc == 1
+        let gzr = targz_list_entries("arc.tar.gz")?
+        assert gzr.len() == 1
+        let gzx = targz_extract_to_bounded("arc.tar.gz", "ungz", DEFAULT_MAX_EXTRACT_BYTES)?
+        assert gzx == 1
+        assert std.sys.Fs.read_text("ungz/note.txt")? == "keep me"
+
+        // DU chart & palette
+        let du = disk_usage("work", 3)?
+        assert du.files == 1
+        let chart = format_du_chart(du, 10)
+        assert chart.contains("#")
+        let bms: Map<str, str> = Map.new()
+        bms.insert("docs", "/home/docs")
+        let phits = palette_search("trash", bms, 5)
+        assert phits.len() >= 1
+
+        // v1.0: folder preview, depth-bounded search, O(N log N) find_duplicates, zip_update_bytes
+        let dprev = preview_path("work", 10)?
+        assert dprev.contains("[dir]")
+        assert dprev.contains("note.txt")
+
+        std.sys.Fs.make_dir_all("work/sub/deep")?
+        std.sys.write_text("work/sub/a.txt", "same")?
+        std.sys.write_text("work/sub/deep/b.txt", "same")?
+        let shallow = search_tree_depth("work", ".txt", 0, 1)?
+        assert shallow.len() == 1
+        let deep = search_tree_depth("work", ".txt", 0, 3)?
+        assert deep.len() == 3
+
+        let dgroups = find_duplicates("work")?
+        assert dgroups.len() == 1
+        assert dgroups[0].paths.len() == 2
+
+        let _ = zip_create_from_dir("edit.zip", "work")?
+        std.sys.write_text("new_note.txt", "updated body")?
+        let upd_bytes = zip_update_bytes("edit.zip", "note.txt", "new_note.txt")?
+        std.sys.Fs.write_atomic("edit.zip", upd_bytes.view_of())?
+        let _ = zip_extract_to("edit.zip", "edit_out")?
+        assert std.sys.Fs.read_text("edit_out/note.txt")? == "updated body"
+    }
+}
+

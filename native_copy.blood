@@ -1,0 +1,103 @@
+namespace bloodfiles
+
+// Linux native file-engine accelerator backed by native/fast_copy.c:
+// - copy_file_range(2) in-kernel zero-copy with buffered read/write fallback
+// - O_NOFOLLOW on both src and dst, fchmod + futimens preservation, inode sorting
+// - Lock-free pthreads batch copy (including parallel large-file copy)
+// - Parallel pthreads remove_tree (never follows symlinks, bottom-up rmdir)
+// - Unsorted readdir + strstr search (skips Fs.list sort & non-match allocations)
+
+extern service NativeCopy {
+    fn copy_tree_mt(
+        src: [u8],
+        dst: [u8],
+        threads: i32,
+        mut out_files: u64,
+        mut out_dirs: u64,
+        mut out_bytes: u64,
+    ) -> i32 fails { std.os.Errno } = "bf_copy_tree_mt"
+
+    fn copy_file_cfr(
+        src: [u8],
+        dst: [u8],
+        mut out_bytes: u64,
+    ) -> i32 fails { std.os.Errno } = "bf_copy_file_cfr"
+
+    fn remove_tree_mt(
+        path: [u8],
+        threads: i32,
+    ) -> i32 fails { std.os.Errno } = "bf_remove_tree_mt"
+
+    fn search_tree_fast(
+        root: [u8],
+        query: [u8],
+        limit: u64,
+        mut out_buf: [u8],
+        mut out_hits: u64,
+        mut out_written: u64,
+    ) -> i32 fails { std.os.Errno } = "bf_search_tree_fast"
+
+    fn atomic_write_nofollow(
+        path: [u8],
+        data: [u8],
+    ) -> i32 fails { std.os.Errno } = "bf_atomic_write_nofollow"
+
+    fn now_iso8601(
+        mut out_buf: [u8],
+        mut out_len: u64,
+    ) -> i32 fails { std.os.Errno } = "bf_now_iso8601"
+}
+
+pub struct FastSearchResult {
+    pub hits: u64,
+    pub text: str,
+}
+
+pub fn copy_tree_native(src: str, dst: str, threads: u64) -> CopyStats needs { NativeCopy } fails { std.os.Errno } {
+    let files: u64 = 0
+    let dirs: u64 = 0
+    let bytes: u64 = 0
+    let t: i32 = if (threads == 0) { 4 } else if (threads > 8) { 8 } else { threads.to_i32() }
+    let sb: [u8] = src
+    let db: [u8] = dst
+    let _ = NativeCopy.copy_tree_mt(sb, db, t, mut files, mut dirs, mut bytes)?
+    CopyStats { files, dirs, skipped: 0, bytes, verified: 0 }
+}
+
+pub fn remove_tree_native(path: str, threads: u64) needs { NativeCopy } fails { std.os.Errno } {
+    let t: i32 = if (threads == 0) { 4 } else if (threads > 8) { 8 } else { threads.to_i32() }
+    let pb: [u8] = path
+    let _ = NativeCopy.remove_tree_mt(pb, t)?
+}
+
+pub fn search_tree_native(root: str, query: str, limit: u64) -> FastSearchResult needs { NativeCopy } fails { std.os.Errno } {
+    let rb: [u8] = root
+    let qb: [u8] = query
+    let buf: Vec<u8> = Vec.filled(262144, 0u8)
+    let hits: u64 = 0
+    let written: u64 = 0
+    let _ = NativeCopy.search_tree_fast(rb, qb, limit, mut buf, mut hits, mut written)?
+    if (written > buf.len() && written <= 67108864) {
+        buf = Vec.filled(written, 0u8)
+        hits = 0
+        written = 0
+        let _ = NativeCopy.search_tree_fast(rb, qb, limit, mut buf, mut hits, mut written)?
+    }
+    let end = if (written < buf.len()) { written } else { buf.len() }
+    let text = try { std.text.from_utf8_slice(buf.view_of()[0..end])? } catch { std.Malformed { .. } => "" }
+    FastSearchResult { hits, text }
+}
+
+pub fn atomic_write_safe(path: str, data: [u8]) needs { NativeCopy } fails { std.os.Errno } {
+    let pb: [u8] = path
+    let _ = NativeCopy.atomic_write_nofollow(pb, data)?
+}
+
+pub fn now_iso8601_str() -> str needs { NativeCopy } {
+    let buf: Vec<u8> = Vec.filled(32, 0u8)
+    let n: u64 = 0
+    let _ = try { NativeCopy.now_iso8601(mut buf, mut n)? } catch { std.os.Errno { .. } => return "1970-01-01T00:00:00" }
+    let end = if (n < buf.len()) { n } else { buf.len() }
+    try { std.text.from_utf8_slice(buf.view_of()[0..end])? } catch { std.Malformed { .. } => "1970-01-01T00:00:00" }
+}
+

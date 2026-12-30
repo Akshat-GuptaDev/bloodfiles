@@ -1,0 +1,19 @@
+Package {
+    name: "bloodfiles"
+    version: "0.1.0"
+    entry: "bloodfiles.main"
+    deps: [
+        Dep { name: "zip", source: .Blood },
+        Dep { name: "tar", source: .Blood },
+        Dep { name: "fuzzy", source: .Blood },
+        Dep { name: "regex", source: .Blood },
+    ]
+    ffi: Ffi {
+        symbols: ["bf_copy_file_cfr", "bf_copy_tree_mt", "bf_remove_tree_mt", "bf_search_tree_fast", "bf_atomic_write_nofollow", "bf_now_iso8601"]
+        linux: Link {
+            c_sources: ["native/fast_copy.c"]
+            c_flags: ["-O3", "-D_GNU_SOURCE"]
+            ld_flags: ["-pthread"]
+        }
+    }
+}
