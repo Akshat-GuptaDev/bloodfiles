@@ -35,3 +35,6 @@ Compress-Archive -Path `
     "$PSScriptRoot\README.md" `
     -DestinationPath "$PSScriptRoot\dist\bloodfiles-v2.0-windows-x64.zip" -Force
 Write-Host "ok: packaged $PSScriptRoot\dist\bloodfiles-v2.0-windows-x64.zip"
+$hash = (Get-FileHash -Path "$PSScriptRoot\dist\bloodfiles-v2.0-windows-x64.zip" -Algorithm SHA256).Hash.ToLower()
+"$hash  bloodfiles-v2.0-windows-x64.zip" | Set-Content -Path "$PSScriptRoot\dist\bloodfiles-v2.0-windows-x64.zip.sha256" -Encoding Ascii
+Write-Host "ok: sha256=$hash"

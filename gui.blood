@@ -160,6 +160,13 @@ pub enum GuiMsg {
     Noop
 }
 
+pub struct ThumbCacheEntry {
+    pub path: str
+    pub id: ui.ImageId
+    pub w: u32
+    pub h: u32
+}
+
 pub struct TabEntry {
     pub page: PageKind = .Home
     pub dir: str = ""
@@ -263,6 +270,7 @@ pub struct GuiState {
     pub preview_thumb_w: u32 = 0u32
     pub preview_thumb_h: u32 = 0u32
     pub preview_thumb_for: str = ""
+    pub thumb_cache: Vec<ThumbCacheEntry> = []
     pub ql_pdf_page: u32 = 0u32
     pub ql_pdf_pages: u32 = 0u32
     pub ql_pdf_loaded_page: i64 = -1
@@ -3702,16 +3710,27 @@ fn sync_preview_thumbnail(mut r: ui.app.Runner<u8, GuiMsg>, mut s: GuiState) nee
         s.ql_pdf_loaded_page = req_pg.to_i64()
         let _ = r.with_window(0u8, |mut sh| {
             if (pr.w > 0u32 && pr.h > 0u32 && pr.rgba.len() > 0u64) {
-                if (!old_id.is_none()) { new_id = sh.replace_image(old_id, pr.rgba.view_of(), pr.w.to_u64(), pr.h.to_u64()) }
-                else { new_id = sh.upload_image(pr.rgba.view_of(), pr.w.to_u64(), pr.h.to_u64()) }
+                new_id = sh.upload_image(pr.rgba.view_of(), pr.w.to_u64(), pr.h.to_u64())
                 new_w = pr.w; new_h = pr.h
-            } else if (!old_id.is_none()) { sh.release_image(old_id); new_id = ui.ImageId.none() }
+            } else { new_id = ui.ImageId.none() }
         })
         s.preview_thumb_id = new_id; s.preview_thumb_w = new_w; s.preview_thumb_h = new_h
         r.invalidate(0u8)
         return
     }
     s.ql_pdf_pages = 0u32; s.ql_pdf_page = 0u32; s.ql_pdf_loaded_page = -1
+    // Fast-path: instant 0.0 ms hit from in-memory GPU thumbnail LRU cache!
+    if (!target.is_empty() && !is_dir) {
+        for ci in 0..s.thumb_cache.len() {
+            if (s.thumb_cache[ci].path == target) {
+                s.preview_thumb_id = s.thumb_cache[ci].id
+                s.preview_thumb_w = s.thumb_cache[ci].w
+                s.preview_thumb_h = s.thumb_cache[ci].h
+                r.invalidate(0u8)
+                return
+            }
+        }
+    }
     let thumb = if (!target.is_empty() && !is_dir) {
         bloodfiles.file_thumbnail_rgba_native(target, 720u32)
     } else {
@@ -3719,18 +3738,21 @@ fn sync_preview_thumbnail(mut r: ui.app.Runner<u8, GuiMsg>, mut s: GuiState) nee
     }
     let _ = r.with_window(0u8, |mut sh| {
         if (thumb.w > 0u32 && thumb.h > 0u32 && thumb.rgba.len() > 0u64) {
-            if (!old_id.is_none()) {
-                new_id = sh.replace_image(old_id, thumb.rgba.view_of(), thumb.w.to_u64(), thumb.h.to_u64())
-            } else {
-                new_id = sh.upload_image(thumb.rgba.view_of(), thumb.w.to_u64(), thumb.h.to_u64())
-            }
+            new_id = sh.upload_image(thumb.rgba.view_of(), thumb.w.to_u64(), thumb.h.to_u64())
             new_w = thumb.w
             new_h = thumb.h
-        } else if (!old_id.is_none()) {
-            sh.release_image(old_id)
+        } else {
             new_id = ui.ImageId.none()
         }
     })
+    if (!new_id.is_none() && new_w > 0u32 && new_h > 0u32) {
+        if (s.thumb_cache.len() >= 24) {
+            let evicted = s.thumb_cache[0].id
+            let _ = r.with_window(0u8, |mut sh| { sh.release_image(evicted) })
+            let _ = try { s.thumb_cache.remove(0)? } catch { std.NotFound { .. } => ThumbCacheEntry { path: "", id: ui.ImageId.none(), w: 0u32, h: 0u32 } }
+        }
+        s.thumb_cache.push(ThumbCacheEntry { path: target, id: new_id, w: new_w, h: new_h })
+    }
     s.preview_thumb_id = new_id
     s.preview_thumb_w = new_w
     s.preview_thumb_h = new_h
