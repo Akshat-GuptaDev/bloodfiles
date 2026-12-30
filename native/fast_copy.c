@@ -947,3 +947,116 @@ int bf_now_iso8601(unsigned char *out_buf, size_t out_cap, unsigned long long *o
     return 0;
 }
 
+int bf_reveal_file(const unsigned char *path_ptr, size_t path_len) {
+    (void)path_ptr;
+    (void)path_len;
+    return -ENOSYS;
+}
+
+int bf_pick_folder(unsigned char *out_buf, size_t out_cap, unsigned long long *out_len) {
+    (void)out_buf;
+    (void)out_cap;
+    if (out_len) *out_len = 0;
+    return -ENOSYS;
+}
+
+int bf_open_file(const unsigned char *path_ptr, size_t path_len) {
+    (void)path_ptr; (void)path_len;
+    return -ENOSYS;
+}
+
+int bf_drive_info(
+    const unsigned char *root_ptr, size_t root_len,
+    unsigned char *label_buf, size_t label_cap,
+    unsigned long long *out_label_len,
+    unsigned long long *out_free_bytes,
+    unsigned long long *out_total_bytes
+) {
+    (void)root_ptr; (void)root_len; (void)label_buf; (void)label_cap;
+    if (out_label_len) *out_label_len = 0;
+    if (out_free_bytes) *out_free_bytes = 0;
+    if (out_total_bytes) *out_total_bytes = 0;
+    return -ENOSYS;
+}
+
+int bf_read_head_bytes(
+    const unsigned char *path_ptr, size_t path_len,
+    unsigned long long max_bytes,
+    unsigned char *out_buf, size_t out_cap,
+    unsigned long long *out_len
+) {
+    (void)path_ptr; (void)path_len; (void)max_bytes; (void)out_buf; (void)out_cap;
+    if (out_len) *out_len = 0;
+    return -ENOSYS;
+}
+
+int bf_wsl_distros(unsigned char *out_buf, size_t out_cap, unsigned long long *out_len) {
+    (void)out_buf; (void)out_cap;
+    if (out_len) *out_len = 0;
+    return -ENOSYS;
+}
+
+int bf_open_terminal(const unsigned char *dir_ptr, size_t dir_len) {
+    (void)dir_ptr; (void)dir_len;
+    return -ENOSYS;
+}
+
+int bf_copy_text(const unsigned char *text_ptr, size_t text_len) {
+    (void)text_ptr; (void)text_len;
+    return -ENOSYS;
+}
+
+int bf_format_mtime(long long mtime_ns, unsigned char *out_buf, size_t out_cap, unsigned long long *out_len) {
+    (void)mtime_ns; (void)out_buf; (void)out_cap;
+    if (out_len) *out_len = 0;
+    return -ENOSYS;
+}
+
+int bf_file_thumbnail_rgba(
+    const unsigned char *path, size_t path_len, unsigned int max_px,
+    unsigned char *out_rgba, size_t out_cap, unsigned int *out_w, unsigned int *out_h
+) {
+    (void)path; (void)path_len; (void)max_px; (void)out_rgba; (void)out_cap;
+    if (out_w) *out_w = 0;
+    if (out_h) *out_h = 0;
+    return -ENOSYS;
+}
+
+int bf_preview_host_sync(
+    const unsigned char *path, size_t path_len, int show,
+    int top_pt, int right_inset_pt, int width_pt, int bottom_pt
+) {
+    (void)path; (void)path_len; (void)show;
+    (void)top_pt; (void)right_inset_pt; (void)width_pt; (void)bottom_pt;
+    return -ENOSYS;
+}
+
+int bf_du_start_slot(int slot_id, const unsigned char *root, size_t root_len) {
+    (void)slot_id; (void)root; (void)root_len; return -ENOSYS;
+}
+int bf_du_cancel_slot(int slot_id) { (void)slot_id; return -ENOSYS; }
+int bf_du_poll_slot(int slot_id, int *out_running, unsigned long long *out_files, unsigned long long *out_dirs, unsigned long long *out_bytes, unsigned char *out_buf, size_t out_cap, unsigned long long *out_written) {
+    (void)slot_id; (void)out_buf; (void)out_cap;
+    if (out_running) *out_running = 0;
+    if (out_files) *out_files = 0;
+    if (out_dirs) *out_dirs = 0;
+    if (out_bytes) *out_bytes = 0;
+    if (out_written) *out_written = 0;
+    return -ENOSYS;
+}
+
+int bf_pdf_render_page_rgba(
+    const unsigned char *path, size_t path_len, unsigned int page_ix, unsigned int max_px,
+    unsigned char *out_rgba, size_t out_cap, unsigned int *out_w, unsigned int *out_h, unsigned int *out_pages
+) {
+    (void)path; (void)path_len; (void)page_ix; (void)max_px; (void)out_rgba; (void)out_cap;
+    if (out_w) *out_w = 0; if (out_h) *out_h = 0; if (out_pages) *out_pages = 0;
+    return -ENOSYS;
+}
+int bf_win_reg_flags(int *out_startup, int *out_ctxmenu) {
+    if (out_startup) *out_startup = 0; if (out_ctxmenu) *out_ctxmenu = 0; return -ENOSYS;
+}
+int bf_win_set_startup(int enable) { (void)enable; return -ENOSYS; }
+int bf_win_set_ctxmenu(int enable) { (void)enable; return -ENOSYS; }
+int bf_win_set_default_fm(int enable) { (void)enable; return -ENOSYS; }
+

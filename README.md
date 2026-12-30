@@ -1,64 +1,121 @@
-# bloodfiles (v1.2)
+# bloodfiles v2.0
 
-A fast, hardened, `rustyfiles`-inspired dual-pane file manager written in the [Blood](https://github.com/anomalyco/blood) programming language (`v0.0.26`), paired with a Linux C/`pthreads` native accelerator (`native/fast_copy.c`).
+A fast, standalone, **100% Blood-native** desktop file manager & CLI written in **Blood `0.0.26`** with Win32 / Direct3D 12 / DirectWrite rendering and native C accelerators. Zero Electron, zero Chromium, zero WebView.
+
+---
 
 ## Features
 
-- **Interactive Dual-Pane Shell (`bloodfiles` / `bloodfiles shell [dir]`):**
-  - Tabs, dual panes (`left`/`right`/`toggle`), archive browsing (`zip`, `tar`, `tar.gz`)
-  - Persistent color tags, bookmarks, undo/redo (including `trash`), and session save/load
-  - `preview <file|dir>`, `compare [--content] [--recursive]`, `trash`, `trash-list`, `trash-restore`, `trash-empty`, `palette <query>`, `du [top_n] [--chart]`, `dups`, `tag`, `bookmark`, `rm`
-- **Direct CLI Commands:**
-  - `ls <dir|archive>` with `--sort name|size|kind|mtime`, `--reverse`, `--no-stat`, `--git`, `--ext`, `--min-size`, `--max-size`, `--tag`, `--limit`
-  - `search <dir> <query> [--depth N] [--limit N]` (unlimited depth uses native unsorted `readdir` + `strstr` with auto-growing buffer)
-  - `fuzzy <dir> <query> [--limit N]` and persistent `index build <dir>` / `index search <query> [--fuzzy]`
-  - `preview <file|dir> [--lines N]` (ANSI-sanitized text preview + bounded directory summary)
-  - `copy <src> <dst> [--on-conflict replace|skip|keep-both] [--verify] [--threads N]`
-  - `move`, `rename`, `bulk-rename [--find|--regex|--prefix|--suffix|--seq|--apply]`, `organize`
-  - `compare <left> <right> [--content] [--recursive]` (streaming 64 KiB byte-for-byte comparison)
-  - `du <dir> [--top N] [--chart]`, `dups <dir>` ($O(N \log N)$ flat sort-and-group), `dedup-rm <dup> <keep>`
-  - `zip list|create|extract|update`, `tar list|create|extract`, `targz list|create|extract`
-  - `trash <path>`, `trash-list`, `trash-restore <name>`, `trash-empty` (escaped `.trashinfo`, real UTC timestamp, `EXDEV` copy+remove fallback)
-  - `palette <query>`, `checksum <file>`, `stats <dir>`, `find-empty <dir>`, `bench <dir> [--copy-to <dst>] [--query <q>] [--threads N] [--all]`
+### Desktop GUI (`bloodfiles.exe`)
+- **Original Obsidian + Rose-Coral + Teal UI** with crisp vector icons (`ui.canvas`), embedded app icon, and **no background console window** (`WINDOWS_GUI` PE subsystem).
+- **Command Hub (`Home`):** Live storage summary across all drives, quick `Commands` / `Terminal` / `Browse...` actions, 6-card Power Tools launchpad, Pinned Places, and Storage Drives with **percentage used** and **pie-chart Disk Usage buttons**.
+- **Default Sort by Date Modified (newest first)** with clickable `NAME`, `MODIFIED`, `TYPE`, and `SIZE` columns formatted in the user's local timezone.
+- **Multi-Tab & Dual-Pane Browsing:** Open unlimited tabs, toggle side-by-side Dual Pane, switch between List & Grid views, and pin custom folders.
+- **Live As-You-Type Search:** Instant filtering in `Here` (current folder) or `Deep` (recursive subfolder search) with optional **Fuzzy ranking**.
+- **Quick Filter Strip:** One-click folder filters (`All | Folders | Docs | Images | Code | Archives`) + `+ Pin`.
+- **The Shelf:** Cross-folder staging basket (`+ Shelf`, `Shelf` sidebar & Inspector tab, `Copy Here`, `Move Here`, `Remove`, `Clear`).
+- **Command Palette (`Commands` / `F1`):** Quick command & destination jump bar.
+- **Bulk Rename:** Live `Find` / `Replace` / `Prefix` / `Suffix` preview with safe `Apply` count.
+- **Auto-Organize:** Preview grouping files by extension into subfolders before moving.
+- **Non-Blocking Multi-Slot Disk Usage Treemap:**
+  - Click any drive's **pie button** to immediately open a **new `Usage:` tab**.
+  - Runs up to **8 independent concurrent background scans** (`FindFirstFileExW` + `FIND_FIRST_EX_LARGE_FETCH` at `THREAD_PRIORITY_BELOW_NORMAL`) so `C:\` and `E:\` scan in parallel with zero `(Not Responding)`.
+  - Split ranked list (left) + category-colored **block Treemap** (right).
+  - Click any folder block to drill down; **`↑` Up** uses an **in-memory snapshot cache** for instant (`0.0 ms`) zero-rescan navigation.
+- **Universal Inspector & `Space`-Bar Quick Look:**
+  - **Images (`png`, `jpg`, `jpeg`, `webp`, `gif`, `bmp`, `tiff`, `qoi`, `tga`):** Real GPU-rendered `720 px` thumbnails via Windows `IShellItemImageFactory`.
+  - **PDFs:** Real high-DPI page rendering (`720 px` Inspector, **`1024 px` Quick Look**) via Windows 10/11's built-in `Windows.Data.Pdf` engine with **multi-page navigation** (`◀ Prev` / `Page X / Y` / `Next ▶` and `Left`/`Right`/`PageUp`/`PageDown`).
+  - **Office Documents (`.pptx`, `.docx`, `.xlsx`):** Live Microsoft Office **`IPreviewHandler`** (`prevhost.exe` out-of-process COM host) inside the Inspector, with automatic clean extracted text fallback (sorted slide-by-slide text for `.pptx`, paragraphs for `.docx`, sheet names + shared strings for `.xlsx`, plus `.odt`, `.odp`, `.ods`, `.epub`, `.rtf`).
+  - **Videos (`.mp4`, `.mkv`, `.mov`, `.avi`, `.wmv`, `.webm`, `.flv`, `.m4v`):** Real frame thumbnail + clean metadata + `Play Video` button (and optional `Auto-play video on Space` toggle in Settings).
+  - **Archives (`.zip`, `.tar`, `.tar.gz`):** Entry listings.
+  - **Text / Code / Binary:** Bounded text reads and hex dump fallback.
+- **Power Actions:** `Open`, `Show` (Explorer reveal), `Terminal` (PowerShell in active folder), `Copy Path` (Win32 clipboard), `Duplicate`, `Zip Folder`, `FNV-1a Checksum`, `Empty Folders`, `Duplicate Finder`, `Compare Panes`, `File Types`, `Trash` (restore / empty), `Undo` / `Redo`, and color tags.
+- **Categorized & Searchable Settings:**
+  - **`Overview`:** 2-column "Most asked" toggle cards + live "Features" status pills.
+  - **`bloodfiles and Windows`:** Safe, reversible per-user (`HKCU`) integration toggles:
+    - **Start with Windows** (`HKCU\...\Run\bloodfiles`).
+    - **`"Open in bloodfiles"` right-click folder menu**.
+    - **Set `bloodfiles` as default folder handler** (toggle off anytime to restore File Explorer; never modifies `HKLM`).
+    - **Auto-play video on Space**.
+  - **`General`, `Appearance`, `Files`, `Search`, `Preview & Look`, `About`.**
 
-## Security Hardening
+> **Platform Note (Video Playback):** Blood `0.0.26` does not ship an embedded GPU video/audio decoder, and Windows does not register an `IPreviewHandler` for `.mp4`/`.mkv` by default. Quick Look displays a crisp video frame thumbnail and metadata with a `Play Video` button (and optional auto-open in your default media player).
 
-- **Zip Slip & Tar Slip** protection (`is_safe_rel_path`) + 256 MiB bounded extraction (`DEFAULT_MAX_EXTRACT_BYTES`).
-- **Bounded, symlink-safe archive reads** (`read_regular_bounded_nofollow`).
-- **CVE-2026-152624-class TOCTOU protection** on `zip update` via `bf_atomic_write_nofollow` (`O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` with PID + monotonic clock + atomic counter suffix, `fsync`, and atomic `rename`).
-- **`O_NOFOLLOW`** on both source and destination in `native/fast_copy.c`, self-copy `realpath` guard, embedded NUL rejection, and `is_safe_entry_name` checks in shell/rename operations.
-- **Lossless TSV escaping** (`escape_tsv_field` / `unescape_tsv_field`) for state files and `.trashinfo` `Path=` (prevents newline header injection).
-- **Safe duplicate deletion** (`delete_duplicate_safe`) checks distinct regular files, inode/dev hard-link identity, and streaming byte-for-byte equality.
+---
 
-## Project Structure
+## Download & Install (Windows x64)
 
-- `package.blood` / `package.lock` — package manifest, pure-Blood deps (`zip`, `tar`, `fuzzy`, `regex`), Linux FFI link config
-- `main.blood` — CLI dispatch, interactive dual-pane shell, and unit tests (`6/6` passing on `MemFs`)
-- `fs_ops.blood` — listing, sorting, search, indexing, streaming compare, $O(N \log N)$ `find_duplicates`, `zip`/`tar`, bulk rename, organize, preview
-- `extras.blood` — XDG Trash, Git status badges, pure-Blood `tar.gz`, DU ASCII chart, fuzzy command palette
-- `state.blood` — `Workspace`, tabs, tags, bookmarks, persistent undo/redo & session state
-- `security.blood` — path validation, terminal sanitization, TSV escaping, hex formatting
-- `native_copy.blood` / `native/fast_copy.c` — Linux C accelerator (`copy_file_range`, `posix_fadvise`, `pthreads` copy/remove, unsorted `readdir` search, `bf_atomic_write_nofollow`, `bf_now_iso8601`)
+### Option A — Portable (Zero Install)
+1. Download **`bloodfiles-v2.0-windows-x64.zip`** from Releases (or run `.\build-win.ps1` locally to generate it in `dist\`).
+2. Extract the zip anywhere.
+3. Double-click **`bloodfiles.exe`** — launches cleanly with no terminal window.
 
-## Build & Test (Linux / WSL2)
+### Option B — Per-User App Install (Start Menu + Desktop Shortcut, No Admin)
+1. Extract **`bloodfiles-v2.0-windows-x64.zip`**.
+2. Right-click **`install-bloodfiles.ps1`** → **Run with PowerShell**.
+   - Installs to `%LOCALAPPDATA%\Programs\bloodfiles\`.
+   - Creates **Start Menu** and **Desktop** shortcuts using the embedded `bloodfiles` icon.
+3. To uninstall cleanly (and restore File Explorer defaults), run:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\bloodfiles\uninstall-bloodfiles.ps1"
+   ```
 
-Requires Blood `0.0.26` and `clang` / `gcc`.
+---
 
-```bash
-blood check
-blood test
-BLOOD_CPU=native blood build --opt 3 -o ./bloodfiles
-./bloodfiles version
+## Keyboard Shortcuts
+
+| Key | Action |
+|---|---|
+| `Space` | Open / close **Quick Look** preview modal |
+| `Esc` | Close Quick Look, Command Palette, drawer, or clear search |
+| `Left` / `Right` / `PageUp` / `PageDown` | Previous / next page in Quick Look (multi-page PDFs) |
+| `F1` | Toggle **Command Palette** |
+| `F5` | Refresh active folder(s) & preview |
+| `Up` / `Down` | Move selection |
+| `Alt + Up` | Go to parent folder |
+| `Tab` | Switch pane focus (Dual Pane mode) |
+
+---
+
+## Native C Accelerators
+
+| File | Purpose |
+|---|---|
+| `native/fast_copy_win.c` | Multithreaded Win32 copy/remove/search, atomic writes, `ShellExecuteW` open/reveal/terminal, clipboard, drive info, WSL enumeration, `bf_format_mtime`, `IShellItemImageFactory` thumbnails, `Windows.Data.Pdf` multi-page renderer, reversible `HKCU` Windows integration |
+| `native/preview_host_win.c` | Out-of-process Windows `IPreviewHandler` (`prevhost.exe`) host on a dedicated STA thread for live PowerPoint / Word / Excel previews |
+| `native/du_scan_win.c` | 8-slot concurrent background Win32 disk usage scanner (`FindFirstFileExW` + `FIND_FIRST_EX_LARGE_FETCH` at below-normal priority) |
+| `native/fast_copy.c` | Linux native `copy_file_range` + pthreads implementation (with `-ENOSYS` stubs for Windows-only GUI helpers) |
+
+---
+
+## Building from Source
+
+### Prerequisites (Windows x64)
+- **Blood `0.0.26`** (`blood.exe` on `PATH`)
+- **LLVM / `clang`** (`BLOOD_CC` pointing to `clang.exe`)
+- MSVC Build Tools & Windows SDK `10.0.26100.0`
+
+### One-Command Windows Build & Package
+```powershell
+Set-Location F:\bloodfiles
+.\build-win.ps1
 ```
+This runs:
+1. `blood pkg lock`
+2. `blood check --all-errors`
+3. `blood build bloodfiles.gui.main --opt 3 -o bloodfiles.exe`
+4. `blood build bloodfiles.main --opt 3 -o bloodfiles-cli.exe`
+5. Patches `bloodfiles.exe` PE Subsystem to `WINDOWS_GUI` (no console window)
+6. `blood test`
+7. Packages `dist\bloodfiles-v2.0-windows-x64.zip`
 
-### Windows Note
+### CLI Usage (`bloodfiles-cli.exe`)
+```powershell
+.\bloodfiles-cli.exe --help
+```
+Run `bloodfiles-cli.exe` for fast terminal-based file operations, hashing, duplicate scanning, disk usage, bulk rename, and directory comparison.
 
-`native/fast_copy.c` uses Linux-specific APIs (`copy_file_range`, `pthreads`, `O_NOFOLLOW`, `dirent.h`, `gmtime_r`) and `package.blood` currently configures `linux: Link`. On Windows:
-- Clone to `F:\bloodfiles`: `git clone https://github.com/Akshat-GuptaDev/bloodfiles.git F:\bloodfiles`
-- Build and run inside **WSL2 (Ubuntu)**, or add a `windows:` backend / pure-Blood fallback for native Windows builds.
+---
 
-## Highlights from Benchmarks (Linux VM, `bloodfiles` vs single-threaded Rust baseline)
-
-- `dups` (`tree_10k`, 10k identical 256 B files): **58.06 ms** (down from 5,419 ms after fixing $O(N^2)$ bucket cloning — **93.3× faster**)
-- `flat_20k` (median of 3): `list_no_stat` **8.55 ms** vs 11.13 ms sorted, `list_stat` **29.94 ms** vs 41.01 ms, `sort_by_size` **2.96 ms** vs 4.08 ms, `search("file_00")` **4.00 ms** vs 6.75 ms
-- `tree_10k` copy/remove (4t `pthreads` vs 1t Rust): `copy_tree` **130.9 ms** vs 200.7 ms, `remove_tree` **52.7 ms** vs 68.6 ms
+## License
+Built with Blood by **Akshat-GuptaDev**.
