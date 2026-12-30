@@ -72,7 +72,7 @@ Measured head-to-head on the same machine against `rustyfiles.exe` (`100.79 MB`)
 ## Download & Install (Windows x64)
 
 ### Option A — Portable (Zero Install)
-1. Download **`bloodfiles-v2.0-windows-x64.zip`** (and verify with `.sha256` if desired).
+1. Download **`bloodfiles-v2.0-windows-x64.zip`** (and optional `.sha256` checksum) from the **[Releases page](https://github.com/Akshat-GuptaDev/bloodfiles/releases/tag/v2.0.0)**.
 2. Extract the zip anywhere.
 3. Double-click **`bloodfiles.exe`** — launches cleanly with no terminal window.
 
