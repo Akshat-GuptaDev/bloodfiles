@@ -140,6 +140,9 @@ pub enum GuiMsg {
     RunStats
     RunEmpty
     ToggleQuickLook
+    OpenContextMenu { pane: PaneId, index: u64 }
+    CloseContextMenu
+    CopySelectedName
     QuickLookPrevPage
     QuickLookNextPage
     VideoCmd { cmd: i32 }
@@ -298,6 +301,7 @@ pub struct GuiState {
     pub du_active_slot: i32 = 0
     pub du_next_slot: i32 = 0
     pub show_quicklook: bool = false
+    pub show_ctxmenu: bool = false
     pub office_host_enabled: bool = true
     pub decimal_sizes: bool = false
     pub settings_cat: SettingsCat = .Overview
@@ -2077,13 +2081,33 @@ fn on_gui(mut s: GuiState, move msg: GuiMsg, mut _cmds: ui.Cmds<GuiMsg>) needs {
             }
         }
         .EscapePressed => {
-            if (s.show_quicklook) { s.show_quicklook = false; s.rev += 1 }
+            if (s.show_ctxmenu) { s.show_ctxmenu = false; s.rev += 1 }
+            else if (s.show_quicklook) { s.show_quicklook = false; s.rev += 1 }
             else if (s.show_palette) { s.show_palette = false; s.rev += 1 }
             else if (s.drawer != .None) { s.drawer = .None; s.drawer_text = ""; s.rev += 1 }
             else if (!s.search_query.is_empty()) {
                 s.search_query = ""; s.search_hits.clear(); s.search_ms = ""
                 let p = if (s.active_pane == .Left) { s.left } else { s.right }
                 set_status(mut s, if (p.page == .Folder) { "${p.rows.len()} items" } else { "Ready" }, false)
+            }
+        }
+        .OpenContextMenu { pane, index } => {
+            s.active_pane = pane
+            if (pane == .Left && index < s.left.rows.len()) {
+                s.left.selected = index; s.left.has_selection = true
+            } else if (pane == .Right && index < s.right.rows.len()) {
+                s.right.selected = index; s.right.has_selection = true
+            }
+            update_preview_for(mut s, pane)
+            s.show_ctxmenu = true
+            s.rev += 1
+        }
+        .CloseContextMenu => { s.show_ctxmenu = false; s.rev += 1 }
+        .CopySelectedName => {
+            s.show_ctxmenu = false
+            if (!s.preview_title.is_empty()) {
+                let _ = try { bloodfiles.copy_text_native(s.preview_title)? } catch { std.os.Errno { .. } => () }
+                set_status(mut s, "Copied name \"${s.preview_title}\"", false)
             }
         }
         .ToggleQuickLook => {
@@ -3248,6 +3272,7 @@ fn draw_folder_pane(s: GuiState, pane: PaneId, data: PaneData, mut v: ui.View<Gu
                                     let is_sel = focused && data.has_selection && data.selected == idx
                                     v.col_ix(c, ui.Box { w: .Fill, h: .Fixed { pt: 90.0 }, gap: 7.0, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(if (is_sel) { c_rose_soft() } else { ui.Color.clear() }), hover_bg: .Some(if (is_sel) { c_rose_soft() } else { c_hover() }), border: .Some(if (is_sel) { c_rose_border() } else { ui.Color.clear() }), border_w: if (is_sel) { 1.0 } else { 0.0 }, radius: 8.0, pad: ui.Insets.xy(8.0, 8.0) }) }) { mut v =>
                                         v.on_click(.SelectRow { pane, index: idx })
+                                        v.on_right_click(.OpenContextMenu { pane, index: idx })
                                         draw_item_icon(mut v, "gi", r.name, r.kind, true)
                                         v.text("gn", r.name, v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(c_text()) }))
                                     }
@@ -3264,6 +3289,7 @@ fn draw_folder_pane(s: GuiState, pane: PaneId, data: PaneData, mut v: ui.View<Gu
                         let is_sel = focused && data.has_selection && data.selected == idx
                         v.row_ix(pos, ui.Box { h: .Fixed { pt: 30.0 }, gap: 10.0, align: .Center, style: v.style(ui.Style { bg: .Some(if (is_sel) { c_rose_soft() } else { ui.Color.clear() }), hover_bg: .Some(if (is_sel) { c_rose_soft() } else { c_hover() }), radius: 6.0, pad: ui.Insets.xy(8.0, 3.0) }) }) { mut v =>
                             v.on_click(.SelectRow { pane, index: idx })
+                            v.on_right_click(.OpenContextMenu { pane, index: idx })
                             if (is_sel) { v.rect("ind", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 15.0 }, style: v.style(ui.Style { bg: .Some(c_rose()), radius: 1.5 }) }) }
                             else { v.spacer("sp", .Fixed { pt: 3.0 }, .Fixed { pt: 1.0 }) }
                             draw_item_icon(mut v, "ic", r.name, r.kind, false)
@@ -3511,6 +3537,66 @@ fn draw_palette_bar(s: GuiState, mut v: ui.View<GuiMsg>) {
 
 // ---------- Root Layout ----------
 
+fn ctx_row(mut v: ui.View<GuiMsg>, key: str, icon: IconKind, label: str, hint: str, msg: GuiMsg) {
+    v.row(key, ui.Box { h: .Fixed { pt: 29.0 }, gap: 10.0, align: .Center, justify: .SpaceBetween, style: v.style(ui.Style { hover_bg: .Some(c_rose_soft()), radius: 6.0, pad: ui.Insets.xy(10.0, 3.0) }) }) { mut v =>
+        v.on_click(msg.clone())
+        v.row("l", ui.Box { w: .Fill, h: .Hug, gap: 9.0, align: .Center }) { mut v =>
+            draw_vec_icon(mut v, "ic", icon, 14.0, c_subtext())
+            v.text("lb", label, v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c_text()) }))
+        }
+        if (!hint.is_empty()) {
+            v.text("ht", hint, v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_MONO), color: .Some(c_muted()) }))
+        }
+    }
+}
+
+fn draw_context_menu_overlay(s: GuiState, mut v: ui.View<GuiMsg>) {
+    v.col("ctx_backdrop", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x050608u32, 0.45)), overlay: true }) }) { mut v =>
+        v.on_click(.CloseContextMenu)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseContextMenu)
+        v.col("ctx_card", ui.Box { w: .Fixed { pt: 286.0 }, h: .Hug, gap: 4.0, style: v.style(ui.Style { bg: .Some(c_card()), border: .Some(c_border()), border_w: 1.0, radius: 10.0, pad: ui.Insets.all(8.0) }) }) { mut v =>
+            v.on_click(.Noop)
+            // Top quick icon action bar (Copy, Paste, Rename, +Shelf, Trash)
+            v.row("ctx_top", ui.Box { h: .Fixed { pt: 34.0 }, gap: 4.0, align: .Center, justify: .SpaceBetween, style: v.style(ui.Style { bg: .Some(c_chrome()), radius: 7.0, pad: ui.Insets.xy(6.0, 3.0) }) }) { mut v =>
+                icon_btn(mut v, "cx_cp", .Copy, false, true, .CopyFileOs)
+                icon_btn(mut v, "cx_ps", .Download, false, true, .PasteFilesOs)
+                icon_btn(mut v, "cx_rn", .Wand, false, true, .OpenRenameDrawer)
+                icon_btn(mut v, "cx_sh", .Layers, false, true, .AddToShelf)
+                icon_btn(mut v, "cx_tr", .Trash, false, true, .TrashSelected)
+                icon_btn(mut v, "cx_cl", .Close, false, true, .CloseContextMenu)
+            }
+            hairline_h(mut v, "cx_l1")
+            v.text("cx_nm", s.preview_title, v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(c_rose()) }))
+            ctx_row(mut v, "cr_op", .Preview, "Open", "Enter", .OpenSelected { pane: s.active_pane })
+            ctx_row(mut v, "cr_ql", .Spark, "Quick Look", "Space", .ToggleQuickLook)
+            ctx_row(mut v, "cr_sw", .Folder, "Show in Explorer", "", .RevealSelected)
+            ctx_row(mut v, "cr_dp", .Copy, "Duplicate", "", .DuplicateSelected)
+            hairline_h(mut v, "cx_l2")
+            ctx_row(mut v, "cr_cp", .Link, "Copy item path", "Ctrl+Shift+C", .CopySelectedPath)
+            ctx_row(mut v, "cr_cn", .Doc, "Copy name", "", .CopySelectedName)
+            ctx_row(mut v, "cr_pn", .Bookmark, "Pin folder to sidebar", "", .PinActiveDir)
+            hairline_h(mut v, "cx_l3")
+            if (s.preview_is_dir) {
+                ctx_row(mut v, "cr_zp", .Archive, "Compress to ZIP", "", .ZipSelected)
+            } else {
+                ctx_row(mut v, "cr_hs", .Hash, "Checksum (FNV-1a)", "", .ComputeHash)
+            }
+            v.row("cx_tags", ui.Box { h: .Fixed { pt: 26.0 }, gap: 7.0, align: .Center, justify: .Center }) { mut v =>
+                let tcols = ["red", "orange", "yellow", "green", "blue", "purple"]
+                for i in 0..tcols.len() {
+                    let tc = tcols[i]
+                    v.row_ix(i, ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: v.style(ui.Style { bg: .Some(tag_color(tc)), radius: 7.0 }) }) { mut v =>
+                        v.on_click(.SetTag { color: tc.clone() }); v.decorative()
+                    }
+                }
+                quiet_btn(mut v, "cx_tc", "Clear", false, .SetTag { color: "clear" })
+            }
+            hairline_h(mut v, "cx_l4")
+            ctx_row(mut v, "cr_tm", .Terminal, "Open in Terminal", "", .OpenTerminalHere)
+        }
+    }
+}
+
 fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
     v.stack("outer", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(c_canvas()), corners: .Sharp }) }) { mut v =>
         v.col("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(c_canvas()), corners: .Sharp }) }) { mut v =>
@@ -3557,6 +3643,7 @@ fn draw_gui(s: GuiState, mut v: ui.View<GuiMsg>) {
         }
         }
         if (s.show_quicklook) { draw_quick_look_overlay(s, mut v) }
+        if (s.show_ctxmenu) { draw_context_menu_overlay(s, mut v) }
     }
 }
 
