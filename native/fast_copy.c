@@ -1059,4 +1059,13 @@ int bf_win_reg_flags(int *out_startup, int *out_ctxmenu) {
 int bf_win_set_startup(int enable) { (void)enable; return -ENOSYS; }
 int bf_win_set_ctxmenu(int enable) { (void)enable; return -ENOSYS; }
 int bf_win_set_default_fm(int enable) { (void)enable; return -ENOSYS; }
+int bf_video_host_sync(const unsigned char *p, size_t l, int s, int w, int h) { (void)p;(void)l;(void)s;(void)w;(void)h; return -ENOSYS; }
+int bf_video_control(int cmd) { (void)cmd; return -ENOSYS; }
+int bf_video_poll(int *pl, int *mu, int *lo, long long *po, long long *du) {
+    if (pl) *pl=0; if (mu) *mu=0; if (lo) *lo=0; if (po) *po=0; if (du) *du=0; return -ENOSYS;
+}
+int bf_media_metadata(const unsigned char *p, size_t l, unsigned char *b, size_t c, unsigned long long *ol) {
+    (void)p;(void)l;(void)b;(void)c; if (ol) *ol=0; return -ENOSYS;
+}
+int bf_trash_to_recycle_bin(const unsigned char *p, size_t l) { (void)p;(void)l; return -ENOSYS; }
 

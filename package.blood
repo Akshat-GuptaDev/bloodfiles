@@ -21,16 +21,16 @@ Package {
         copyright: "Copyright (c) 2026 Akshat-GuptaDev"
     }
     ffi: Ffi {
-        symbols: ["bf_copy_file_cfr", "bf_copy_tree_mt", "bf_remove_tree_mt", "bf_search_tree_fast", "bf_atomic_write_nofollow", "bf_now_iso8601", "bf_reveal_file", "bf_pick_folder", "bf_open_file", "bf_drive_info", "bf_read_head_bytes", "bf_wsl_distros", "bf_open_terminal", "bf_copy_text", "bf_format_mtime", "bf_file_thumbnail_rgba", "bf_preview_host_sync", "bf_du_start_slot", "bf_du_cancel_slot", "bf_du_poll_slot", "bf_pdf_render_page_rgba", "bf_win_reg_flags", "bf_win_set_startup", "bf_win_set_ctxmenu", "bf_win_set_default_fm"]
+        symbols: ["bf_copy_file_cfr", "bf_copy_tree_mt", "bf_remove_tree_mt", "bf_search_tree_fast", "bf_atomic_write_nofollow", "bf_now_iso8601", "bf_reveal_file", "bf_pick_folder", "bf_open_file", "bf_drive_info", "bf_read_head_bytes", "bf_wsl_distros", "bf_open_terminal", "bf_copy_text", "bf_format_mtime", "bf_file_thumbnail_rgba", "bf_preview_host_sync", "bf_du_start_slot", "bf_du_cancel_slot", "bf_du_poll_slot", "bf_pdf_render_page_rgba", "bf_win_reg_flags", "bf_win_set_startup", "bf_win_set_ctxmenu", "bf_win_set_default_fm", "bf_video_host_sync", "bf_video_control", "bf_video_poll", "bf_media_metadata", "bf_trash_to_recycle_bin"]
         linux: Link {
             c_sources: ["native/fast_copy.c"]
             c_flags: ["-O3", "-D_GNU_SOURCE"]
             ld_flags: ["-pthread"]
         }
         windows: Link {
-            c_sources: ["native/fast_copy_win.c", "native/preview_host_win.c", "native/du_scan_win.c"]
+            c_sources: ["native/fast_copy_win.c", "native/preview_host_win.c", "native/du_scan_win.c", "native/video_host_win.c", "native/meta_win.c"]
             c_flags: ["-O3"]
-            libs: ["kernel32", "shell32", "ole32", "user32", "advapi32", "gdi32", "runtimeobject", "windowscodecs", "shlwapi"]
+            libs: ["kernel32", "shell32", "ole32", "user32", "advapi32", "gdi32", "runtimeobject", "windowscodecs", "shlwapi", "mfplay", "propsys", "uuid"]
         }
     }
 }

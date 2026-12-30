@@ -156,6 +156,35 @@ extern service NativeCopy {
     fn win_set_default_fm(
         enable: i32,
     ) -> i32 fails { std.os.Errno } = "bf_win_set_default_fm"
+
+    fn video_host_sync(
+        path: [u8],
+        show: i32,
+        w_pt: i32,
+        h_pt: i32,
+    ) -> i32 fails { std.os.Errno } = "bf_video_host_sync"
+
+    fn video_control(
+        cmd: i32,
+    ) -> i32 fails { std.os.Errno } = "bf_video_control"
+
+    fn video_poll(
+        mut out_playing: i32,
+        mut out_muted: i32,
+        mut out_loop: i32,
+        mut out_pos_ms: i64,
+        mut out_dur_ms: i64,
+    ) -> i32 fails { std.os.Errno } = "bf_video_poll"
+
+    fn media_metadata(
+        path: [u8],
+        mut out_buf: [u8],
+        mut out_len: u64,
+    ) -> i32 fails { std.os.Errno } = "bf_media_metadata"
+
+    fn trash_to_recycle_bin(
+        path: [u8],
+    ) -> i32 fails { std.os.Errno } = "bf_trash_to_recycle_bin"
 }
 
 pub struct FastSearchResult {
@@ -415,5 +444,45 @@ pub fn win_set_ctxmenu_native(enable: bool) needs { NativeCopy } {
 pub fn win_set_default_fm_native(enable: bool) needs { NativeCopy } {
     let v: i32 = if (enable) { 1 } else { 0 }
     let _ = try { NativeCopy.win_set_default_fm(v)? } catch { std.os.Errno { .. } => 0 }
+}
+
+pub struct VideoPoll {
+    pub playing: bool,
+    pub muted: bool,
+    pub loop_on: bool,
+    pub pos_ms: i64,
+    pub dur_ms: i64,
+}
+
+pub fn video_host_sync_native(path: str, show: bool, w_pt: i32, h_pt: i32) needs { NativeCopy } {
+    let pb: [u8] = path
+    let sh: i32 = if (show) { 1 } else { 0 }
+    let _ = try { NativeCopy.video_host_sync(pb, sh, w_pt, h_pt)? } catch { std.os.Errno { .. } => 0 }
+}
+
+pub fn video_control_native(cmd: i32) needs { NativeCopy } {
+    let _ = try { NativeCopy.video_control(cmd)? } catch { std.os.Errno { .. } => 0 }
+}
+
+pub fn video_poll_native() -> VideoPoll needs { NativeCopy } {
+    let pl: i32 = 0; let mu: i32 = 0; let lo: i32 = 0; let po: i64 = 0; let du: i64 = 0
+    let _ = try { NativeCopy.video_poll(mut pl, mut mu, mut lo, mut po, mut du)? } catch { std.os.Errno { .. } => 0 }
+    VideoPoll { playing: pl != 0, muted: mu != 0, loop_on: lo != 0, pos_ms: po, dur_ms: du }
+}
+
+pub fn media_metadata_native(path: str) -> str needs { NativeCopy } {
+    let pb: [u8] = path
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let n: u64 = 0
+    let _ = try { NativeCopy.media_metadata(pb, mut buf, mut n)? } catch { std.os.Errno { .. } => return "" }
+    if (n == 0) { return "" }
+    let end = if (n < buf.len()) { n } else { buf.len() }
+    try { std.text.from_utf8_slice(buf.view_of()[0..end])? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn trash_to_recycle_bin_native(path: str) -> bool needs { NativeCopy } {
+    let pb: [u8] = path
+    let rc = try { NativeCopy.trash_to_recycle_bin(pb)? } catch { std.os.Errno { .. } => -1 }
+    rc == 0
 }
 

@@ -140,6 +140,7 @@ pub enum GuiMsg {
     ToggleQuickLook
     QuickLookPrevPage
     QuickLookNextPage
+    VideoCmd { cmd: i32 }
     ToggleWinStartup
     ToggleWinCtxMenu
     ToggleWinDefaultFm
@@ -264,6 +265,11 @@ pub struct GuiState {
     pub win_ctxmenu_on: bool = false
     pub win_default_fm_on: bool = false
     pub auto_open_video: bool = false
+    pub vid_playing: bool = false
+    pub vid_muted: bool = false
+    pub vid_loop: bool = true
+    pub vid_pos_ms: i64 = 0
+    pub vid_dur_ms: i64 = 0
     // Bulk rename state
     pub br_find: str = ""
     pub br_replace: str = ""
@@ -1097,11 +1103,15 @@ fn preview_office_or_zip(path: str, ext: str, file_size: u64) -> (str, str) need
     ("${entries.len()} items", body)
 }
 
-fn preview_video_smart(ext: str, file_size: u64) -> (str, str) {
+fn preview_video_smart(path: str, ext: str, file_size: u64) -> (str, str) needs { bloodfiles.NativeCopy } {
     let upper = if (ext == "mp4") { "MP4" } else if (ext == "mkv") { "MKV" } else if (ext == "mov") { "MOV" }
         else if (ext == "avi") { "AVI" } else if (ext == "wmv") { "WMV" } else if (ext == "webm") { "WebM" }
         else if (ext == "m4v") { "M4V" } else if (ext == "flv") { "FLV" } else { "Video" }
-    (upper, "Video Format:  ${upper}\nFile size:     ${bloodfiles.format_bytes(file_size)}\n\nFrame thumbnail shown above when available.\nClick Open to play in your default media player.")
+    let meta = bloodfiles.media_metadata_native(path)
+    if (!meta.is_empty()) {
+        return (upper, "Format:        ${upper}\nFile size:     ${bloodfiles.format_bytes(file_size)}\n${meta}\nPress Space for inline video playback.")
+    }
+    (upper, "Video Format:  ${upper}\nFile size:     ${bloodfiles.format_bytes(file_size)}\n\nPress Space for inline video playback.")
 }
 
 fn preview_universal(r: bloodfiles.FileRow) -> (str, str) needs { std.sys.Fs, bloodfiles.NativeCopy } {
@@ -1114,7 +1124,7 @@ fn preview_universal(r: bloodfiles.FileRow) -> (str, str) needs { std.sys.Fs, bl
         return preview_image_smart(r.path, r.size)
     }
     if (ext == "mp4" || ext == "mkv" || ext == "mov" || ext == "avi" || ext == "wmv" || ext == "webm" || ext == "flv" || ext == "m4v" || ext == "3gp" || ext == "ts") {
-        return preview_video_smart(ext, r.size)
+        return preview_video_smart(r.path, ext, r.size)
     }
     if (ext == "pdf") { return preview_pdf_smart(r.path, r.size) }
     if (ext == "docx" || ext == "docm" || ext == "dotx" || ext == "dotm" ||
@@ -1865,18 +1875,25 @@ fn on_gui(mut s: GuiState, move msg: GuiMsg, mut _cmds: ui.Cmds<GuiMsg>) needs {
         }
         .TrashSelected => {
             if (selected_row(s, s.active_pane) is .Some(r)) {
-                let ts = bloodfiles.now_iso8601_str()
-                let ok = true
-                let dst = try { bloodfiles.trash_put_with_date(r.path, s.trash_root, ts)? } catch {
-                    std.sys.IoError { kind, .. } => { ok = false; set_status(mut s, "Trash failed (${std.text.show(kind)})", true); "" }
-                }
-                if (ok) {
-                    bloodfiles.record_undo(mut s.ws, "trash", r.path, dst)
-                    let _ = try { bloodfiles.save_undo(s.ws)? } catch { std.sys.IoError { .. } => {} }
+                if (bloodfiles.trash_to_recycle_bin_native(r.path)) {
                     let cur = active_pane_dir(s)
                     if (s.active_pane == .Left) { load_pane_inner(mut s.left, cur) } else { load_pane_inner(mut s.right, cur) }
                     update_preview_for(mut s, s.active_pane); load_trash_items(mut s)
-                    set_status(mut s, "Sent \"${r.name}\" to Trash", false)
+                    set_status(mut s, "Sent \"${r.name}\" to Recycle Bin", false)
+                } else {
+                    let ts = bloodfiles.now_iso8601_str()
+                    let ok = true
+                    let dst = try { bloodfiles.trash_put_with_date(r.path, s.trash_root, ts)? } catch {
+                        std.sys.IoError { kind, .. } => { ok = false; set_status(mut s, "Trash failed (${std.text.show(kind)})", true); "" }
+                    }
+                    if (ok) {
+                        bloodfiles.record_undo(mut s.ws, "trash", r.path, dst)
+                        let _ = try { bloodfiles.save_undo(s.ws)? } catch { std.sys.IoError { .. } => {} }
+                        let cur = active_pane_dir(s)
+                        if (s.active_pane == .Left) { load_pane_inner(mut s.left, cur) } else { load_pane_inner(mut s.right, cur) }
+                        update_preview_for(mut s, s.active_pane); load_trash_items(mut s)
+                        set_status(mut s, "Sent \"${r.name}\" to Trash", false)
+                    }
                 }
             }
         }
@@ -2076,6 +2093,10 @@ fn on_gui(mut s: GuiState, move msg: GuiMsg, mut _cmds: ui.Cmds<GuiMsg>) needs {
                 s.ql_pdf_page += 1u32
                 s.rev += 1
             }
+        }
+        .VideoCmd { cmd } => {
+            bloodfiles.video_control_native(cmd)
+            s.rev += 1
         }
         .ToggleWinStartup => {
             s.win_startup_on = !s.win_startup_on
@@ -2980,6 +3001,15 @@ fn is_video_ext(path: str) -> bool {
     ext == "mp4" || ext == "mkv" || ext == "mov" || ext == "avi" || ext == "wmv" || ext == "webm" || ext == "m4v" || ext == "flv"
 }
 
+fn fmt_mmss(ms: i64) -> str {
+    let total_s: i64 = if (ms > 0) { ms / 1000 } else { 0 }
+    let m = total_s / 60
+    let sec = total_s % 60
+    let ms_str = if (m < 10) { "0${m}" } else { "${m}" }
+    let ss_str = if (sec < 10) { "0${sec}" } else { "${sec}" }
+    "${ms_str}:${ss_str}"
+}
+
 fn draw_quick_look_overlay(s: GuiState, mut v: ui.View<GuiMsg>) {
     let is_pdf = to_lower_ascii(bloodfiles.file_ext(s.preview_path)) == "pdf"
     let is_vid = is_video_ext(s.preview_path)
@@ -3015,7 +3045,24 @@ fn draw_quick_look_overlay(s: GuiState, mut v: ui.View<GuiMsg>) {
                 }
             }
             hairline_h(mut v, "ql_l")
-            if (!s.preview_thumb_id.is_none() && s.preview_thumb_w > 0u32 && s.preview_thumb_h > 0u32) {
+            if (is_vid) {
+                // Dedicated inline MFPlay video viewport + sleek control bar
+                v.col("ql_vid_box", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x090a0du32, 1.0)), radius: 8.0 }) }) { mut v =>
+                    v.text("ql_vl", "Playing inline with Windows Media Foundation...", v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(c_muted()) }))
+                }
+                v.row("ql_vctl", ui.Box { h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween, style: v.style(ui.Style { bg: .Some(c_chrome()), border: .Some(c_border()), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(12.0, 4.0) }) }) { mut v =>
+                    v.row("vc_l", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                        pill_btn(mut v, "vp_pp", if (s.vid_playing) { "Pause" } else { "Play" }, 1, .VideoCmd { cmd: 1 })
+                        quiet_btn(mut v, "vp_bw", "-5s", false, .VideoCmd { cmd: 4 })
+                        quiet_btn(mut v, "vp_fw", "+5s", false, .VideoCmd { cmd: 5 })
+                        v.text("vp_tm", "${fmt_mmss(s.vid_pos_ms)} / ${fmt_mmss(s.vid_dur_ms)}", v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(c_teal()) }))
+                    }
+                    v.row("vc_r", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                        quiet_btn(mut v, "vp_lp", if (s.vid_loop) { "Loop: On" } else { "Loop: Off" }, s.vid_loop, .VideoCmd { cmd: 3 })
+                        quiet_btn(mut v, "vp_mu", if (s.vid_muted) { "Muted" } else { "Sound" }, !s.vid_muted, .VideoCmd { cmd: 2 })
+                    }
+                }
+            } else if (!s.preview_thumb_id.is_none() && s.preview_thumb_w > 0u32 && s.preview_thumb_h > 0u32) {
                 let max_w: f32 = 870.0
                 let max_h: f32 = 540.0
                 let tw: f32 = s.preview_thumb_w.to_f32()
@@ -3511,6 +3558,19 @@ fn should_show_office_host(s: GuiState) -> bool {
 }
 
 fn sync_preview_thumbnail(mut r: ui.app.Runner<u8, GuiMsg>, mut s: GuiState) needs { bloodfiles.NativeCopy, ui.WindowHost } {
+    // Sync inline MFPlay video player inside Quick Look modal (Space)
+    let show_vid = s.show_quicklook && !s.preview_path.is_empty() && !s.preview_is_dir && is_video_ext(s.preview_path)
+    bloodfiles.video_host_sync_native(s.preview_path, show_vid, 860, 480)
+    if (show_vid) {
+        let vp = bloodfiles.video_poll_native()
+        s.vid_playing = vp.playing
+        s.vid_muted = vp.muted
+        s.vid_loop = vp.loop_on
+        s.vid_pos_ms = vp.pos_ms
+        s.vid_dur_ms = vp.dur_ms
+        r.invalidate(0u8)
+    }
+
     // Sync native Windows IPreviewHandler host for Office files (PPTX/DOCX/XLSX/PPT/DOC/XLS)
     let show_host = should_show_office_host(s)
     bloodfiles.preview_host_sync_native(s.preview_path, show_host, 206, 13, 282, 39)
